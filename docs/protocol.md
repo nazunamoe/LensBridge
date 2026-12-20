@@ -48,6 +48,10 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"setZoom","zoom":0.6}
 {"type":"ping","t":123456789}
 {"type":"getLogs","epoch":1734650000000,"after":42}
+{"type":"setFocus","x":0.5,"y":0.4,"lock":false}
+{"type":"setAeAfLock","lock":true}
+{"type":"setAeAfLock","toggle":true}
+{"type":"resetFocus"}
 ```
 
 `stabilization`: `off` | `ois` | `preview` | `video`
@@ -75,7 +79,13 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"stopped"}
 {"type":"logs","epoch":1734650000000,"lines":[{"seq":43,"line":"LB.Session: 송출 시작 요청 ..."}]}
 {"type":"log","epoch":1734650000000,"seq":44,"line":"LB.Camera: 카메라 0 열림 (210ms)"}
+{"type":"focus","locked":true,"x":0.5,"y":0.4}
 ```
+
+초점·노출: `setFocus` 의 x·y는 출력 영상 기준 0~1. 그 지점에 초점을 한 번 맞춘 뒤 그 지점 기준 연속 AF·노출을 이어 가고,
+`lock` 이면 초점을 그 자리에 두고 노출이 자리 잡으면 고정한다(AE_LOCK). `setAeAfLock` 은 지금 상태 그대로 고정·해제,
+`resetFocus` 는 화면 전체 자동으로 되돌린다. 폰은 바뀔 때마다 `focus` 로 알린다(x·y가 없으면 자동).
+렌즈를 바꾸거나 카메라를 다시 열어도 지점·고정을 이어 간다 (고정은 새 렌즈의 노출이 자리 잡은 뒤).
 
 진단 로그: 폰 앱은 최근 로그 300줄을 메모리에 둔다. `epoch` 는 앱 프로세스가 시작된 시각(ms)으로,
 바뀌면 줄 번호(`seq`)가 1부터 다시 시작한다. PC는 연결할 때 지난번에 받은 `epoch`·`seq` 를 `getLogs` 로
