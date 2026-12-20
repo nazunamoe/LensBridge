@@ -1,0 +1,52 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: APK 빌드
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 저장소에 gradle-wrapper.jar 가 없으므로 Gradle을 직접 설치해서 쓴다
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: assembleDebug
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Lint (실패해도 계속)
+        working-directory: android
+        continue-on-error: true
+        run: gradle lintDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LensBridge-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-report
+          path: android/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore

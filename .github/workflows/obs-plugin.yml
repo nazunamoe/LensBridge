@@ -1,0 +1,65 @@
+name: OBS plugin & tools
+
+on:
+  push:
+    branches: [main]
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml']
+  pull_request:
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: obs-plugin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: 프로토콜 테스트 + 가짜 기기 E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 단위 테스트 (OBS 불필요)
+        run: |
+          cmake -S obs-plugin -B build-tests -DLENSBRIDGE_BUILD_PLUGIN=OFF
+          cmake --build build-tests
+          ctest --test-dir build-tests --output-on-failure
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 가짜 기기 ↔ 수신기 E2E
+        run: |
+          python tools/fake_device.py --port 27183 &
+          sleep 1
+          python tools/lb_receive.py --no-adb --probe --caps-json caps.json
+          python tools/lb_receive.py --no-adb --stab video --seconds 2 -o out.bin --meta meta.jsonl
+          python tools/lb_receive.py --no-adb --camera 1 --stab preview --seconds 1
+          test -s out.bin
+          test "$(wc -l < meta.jsonl)" -gt 10
+          python -c "import json; c=json.load(open('caps.json')); assert c['type']=='capabilities' and c['cameras']"
+
+  linux-plugin:
+    name: 플러그인 빌드 (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 의존성
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libobs-dev libavcodec-dev libavutil-dev pkg-config ninja-build
+
+      - name: 빌드
+        run: |
+          cmake -S obs-plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lensbridge-obs-plugin-linux
+          path: dist/
