@@ -3,9 +3,9 @@ name: OBS plugin & tools
 on:
   push:
     branches: [main]
-    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml']
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**']
   pull_request:
-    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml']
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**']
   workflow_dispatch:
 
 concurrency:
@@ -63,3 +63,23 @@ jobs:
         with:
           name: lensbridge-obs-plugin-linux
           path: dist/
+
+  windows-plugin:
+    name: 플러그인 빌드 (Windows, adb 동봉)
+    runs-on: windows-latest
+    env:
+      # 이 OBS 버전의 헤더·FFmpeg로 빌드하고, 그 배포판 DLL과 호환되는지 검사한다
+      OBS_VERSION: '33.0.3'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 빌드 · 호환성 검사 · 설치용 폴더 구성
+        shell: pwsh
+        run: ./.github/scripts/build-windows.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LensBridge-OBS-${{ env.OBS_VERSION }}-Windows-x64
+          path: _win/dist/
+          if-no-files-found: error

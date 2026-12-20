@@ -4,6 +4,11 @@ project(lensbridge VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 소스에 한글 문자열이 있으므로 MSVC는 UTF-8로 읽게 한다
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 option(LENSBRIDGE_BUILD_TESTS "프로토콜 단위 테스트 빌드 (OBS 불필요)" ON)
 option(LENSBRIDGE_BUILD_PLUGIN "OBS 플러그인 빌드 (libobs, FFmpeg 필요)" ON)
 
@@ -17,8 +22,23 @@ endif()
 
 # ---------------------------------------------------------------- 플러그인
 if(LENSBRIDGE_BUILD_PLUGIN)
-  # obs-studio 빌드/설치 트리 또는 obs-plugintemplate의 .deps 가 CMAKE_PREFIX_PATH 에 있어야 한다
-  find_package(libobs REQUIRED)
+  # libobs 찾기, 두 가지 방법:
+  #  1) LIBOBS_INCLUDE_DIR + LIBOBS_LIB 직접 지정 (CI의 Windows 빌드: OBS 소스 헤더 + obs.dll에서 만든 import lib)
+  #  2) find_package(libobs) — obs-studio 빌드 트리, obs-plugintemplate .deps, 리눅스 libobs-dev
+  set(LIBOBS_INCLUDE_DIR "" CACHE PATH "obs-studio/libobs 헤더 경로 (선택)")
+  set(LIBOBS_LIB "" CACHE FILEPATH "obs.lib / libobs.so 경로 (선택)")
+  set(LENSBRIDGE_EXTRA_INCLUDE "" CACHE PATH "obsconfig.h 같은 생성 헤더 경로 (선택)")
+  if(LIBOBS_INCLUDE_DIR AND LIBOBS_LIB)
+    add_library(lensbridge_libobs INTERFACE)
+    target_include_directories(lensbridge_libobs INTERFACE "${LIBOBS_INCLUDE_DIR}")
+    if(LENSBRIDGE_EXTRA_INCLUDE)
+      target_include_directories(lensbridge_libobs INTERFACE "${LENSBRIDGE_EXTRA_INCLUDE}")
+    endif()
+    target_link_libraries(lensbridge_libobs INTERFACE "${LIBOBS_LIB}")
+    add_library(OBS::libobs ALIAS lensbridge_libobs)
+  else()
+    find_package(libobs REQUIRED)
+  endif()
 
   # FFmpeg: Windows는 obs-deps 의 FFmpeg(헤더+import lib)를 FFMPEG_ROOT 로 지정,
   # macOS/Linux는 pkg-config.
@@ -48,7 +68,7 @@ if(LENSBRIDGE_BUILD_PLUGIN)
   target_link_libraries(lensbridge PRIVATE OBS::libobs lensbridge_ffmpeg)
   if(WIN32)
     target_link_libraries(lensbridge PRIVATE ws2_32)
-    target_compile_definitions(lensbridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(lensbridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __STDC_CONSTANT_MACROS)
   endif()
   set_target_properties(lensbridge PROPERTIES PREFIX "")
 

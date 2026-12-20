@@ -31,6 +31,27 @@ using namespace lensbridge;
 
 namespace {
 
+/**
+ * adb 경로 결정: 사용자가 지정했으면 그대로, 비어 있으면 플러그인에 동봉한 adb
+ * (data/obs-plugins/lensbridge/adb/), 그것도 없으면 PATH의 adb.
+ */
+std::string resolve_adb_path(const std::string &setting)
+{
+	if (!setting.empty() && setting != "adb")
+		return setting;
+#ifdef _WIN32
+	char *bundled = obs_module_file("adb/adb.exe");
+#else
+	char *bundled = obs_module_file("adb/adb");
+#endif
+	if (bundled) {
+		std::string path = bundled;
+		bfree(bundled);
+		return path;
+	}
+	return "adb";
+}
+
 struct Settings {
 	std::string adb_path = "adb";
 	std::string serial; // 비면 첫 번째 기기
@@ -110,9 +131,7 @@ public:
 	void update(obs_data_t *data)
 	{
 		Settings s;
-		s.adb_path = obs_data_get_string(data, "adb_path");
-		if (s.adb_path.empty())
-			s.adb_path = "adb";
+		s.adb_path = resolve_adb_path(obs_data_get_string(data, "adb_path"));
 		s.serial = obs_data_get_string(data, "serial");
 		s.port = int(obs_data_get_int(data, "port"));
 		s.camera_id = obs_data_get_string(data, "camera_id");
@@ -640,7 +659,7 @@ static obs_properties_t *lb_properties(void *data)
 
 static void lb_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_string(settings, "adb_path", "adb");
+	obs_data_set_default_string(settings, "adb_path", ""); // 비우면 동봉 adb
 	obs_data_set_default_string(settings, "serial", "");
 	obs_data_set_default_int(settings, "port", kDefaultPort);
 	obs_data_set_default_string(settings, "camera_id", "0");
