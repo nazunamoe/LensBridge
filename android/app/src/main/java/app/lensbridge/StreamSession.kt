@@ -100,6 +100,13 @@ class StreamSession(
                 send(JSONObject().put("type", "stopped"))
             }
             "requestKeyframe" -> encoder?.requestKeyframe()
+            "setZoom" -> {
+                val zoom = msg.optDouble("zoom", Double.NaN)
+                if (!zoom.isNaN()) {
+                    camera?.setZoom(zoom.toFloat())
+                    current = current?.copy(zoom = zoom.toFloat())
+                }
+            }
             "setBitrate" -> {
                 val kbps = msg.optInt("bitrateKbps", 0)
                 if (kbps > 0) {
@@ -127,7 +134,8 @@ class StreamSession(
         stopStream()
         try {
             val manager = context.getSystemService(CameraManager::class.java)
-            val chars = manager.getCameraCharacteristics(config.cameraId)
+            val target = CameraController.resolveTarget(manager, config.cameraId, config.physicalCameraId)
+            val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
 
             val enc = VideoEncoder(config, this)
@@ -140,11 +148,13 @@ class StreamSession(
                 thermalThrottled = false
             }
             synchronized(videoLock) { videoNeedsKeyframe = true }
-            cam.open(config, surface, stab)
+            cam.open(config, target, surface, stab)
 
             val applied = config.copy(stabilization = stab.effective).toJson()
                 .put("ois", stab.oisOn)
                 .put("encoder", enc.encoderName)
+                .put("openedCameraId", target.openId)
+                .put("physicalCameraId", target.physicalId ?: JSONObject.NULL)
             send(JSONObject().put("type", "started").put("applied", applied))
             events.onStateChanged("streaming")
             Log.i(TAG, "스트림 시작 $applied")
@@ -224,6 +234,15 @@ class StreamSession(
 
     override fun onStabilizationApplied(ois: Boolean, videoMode: String) {
         send(JSONObject().put("type", "stabilization").put("ois", ois).put("videoMode", videoMode))
+    }
+
+    override fun onLensChanged(info: JSONObject) {
+        send(info)
+    }
+
+    override fun onCameraNotice(message: String) {
+        Log.i(TAG, message)
+        send(JSONObject().put("type", "notice").put("message", message))
     }
 
     override fun onCameraError(message: String) {

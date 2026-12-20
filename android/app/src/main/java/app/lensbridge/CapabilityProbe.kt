@@ -95,6 +95,9 @@ class CapabilityProbe(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let {
                 o.put("zoomRange", JSONArray(listOf(it.lower.toDouble(), it.upper.toDouble())))
+                // 배열을 다루기 번거로운 클라이언트(OBS obs_data)용 스칼라 값
+                o.put("zoomMin", it.lower.toDouble())
+                o.put("zoomMax", it.upper.toDouble())
             }
         }
 
@@ -105,6 +108,7 @@ class CapabilityProbe(private val context: Context) {
 
         c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.let { f ->
             o.put("focalLengths", JSONArray(f.map { it.toDouble() }))
+            f.firstOrNull()?.let { o.put("focalLength", it.toDouble()) }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

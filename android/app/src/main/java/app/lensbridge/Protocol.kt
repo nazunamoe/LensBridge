@@ -47,6 +47,10 @@ data class StreamConfig(
      */
     val oisWithEis: Boolean = true,
     val hdr: Boolean = false,
+    /** 줌 배율. 논리 카메라에서는 배율에 따라 폰이 광각/메인/망원 렌즈를 알아서 바꾼다. */
+    val zoom: Float = 1.0f,
+    /** 논리 카메라 안의 특정 물리 렌즈로 고정 (null = 자동). */
+    val physicalCameraId: String? = null,
 ) {
     val isHevc: Boolean get() = codec.equals("hevc", ignoreCase = true) || codec.equals("h265", ignoreCase = true)
 
@@ -60,6 +64,8 @@ data class StreamConfig(
         .put("stabilization", stabilization.wire)
         .put("oisWithEis", oisWithEis)
         .put("hdr", hdr)
+        .put("zoom", zoom.toDouble())
+        .put("physicalCameraId", physicalCameraId ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject): StreamConfig {
@@ -74,6 +80,9 @@ data class StreamConfig(
                 stabilization = StabilizationMode.fromWire(o.optString("stabilization", d.stabilization.wire)),
                 oisWithEis = o.optBoolean("oisWithEis", d.oisWithEis),
                 hdr = o.optBoolean("hdr", d.hdr),
+                zoom = o.optDouble("zoom", 1.0).toFloat().coerceIn(0.1f, 100f),
+                physicalCameraId = o.optString("physicalCameraId", "")
+                    .takeIf { it.isNotEmpty() && it != "null" },
             )
         }
     }

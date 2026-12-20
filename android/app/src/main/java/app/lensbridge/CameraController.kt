@@ -2,6 +2,7 @@ package app.lensbridge
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -21,10 +22,16 @@ import android.util.Range
 import android.view.Surface
 import org.json.JSONObject
 import java.util.concurrent.Executor
+import kotlin.math.abs
+
+/** 실제로 열 카메라: 논리 카메라 ID + (선택) 그 안의 물리 렌즈 ID */
+data class CameraTarget(val openId: String, val physicalId: String?)
 
 /**
  * Camera2로 인코더 Surface 하나에 영상을 흘려보낸다.
- * 안정화 키(OIS / EIS)를 요청에 넣고, 실제 적용 값은 CaptureResult에서 읽어 알린다.
+ * - 안정화 키(OIS / EIS)를 요청에 넣고, 실제 적용 값은 CaptureResult에서 읽어 알린다.
+ * - 줌: CONTROL_ZOOM_RATIO (API 30+, 논리 카메라는 배율에 따라 렌즈 자동 전환), 없으면 크롭 디지털 줌.
+ * - 물리 렌즈 고정: 논리 카메라를 열고 출력을 특정 물리 렌즈로 지정. 기기가 거부하면 고정 없이 다시 연다.
  */
 class CameraController(
     private val context: Context,
@@ -33,6 +40,8 @@ class CameraController(
     interface Listener {
         fun onStabilizationApplied(ois: Boolean, videoMode: String)
         fun onFrameMeta(meta: JSONObject)
+        fun onLensChanged(info: JSONObject)
+        fun onCameraNotice(message: String)
         fun onCameraError(message: String)
     }
 
@@ -42,20 +51,36 @@ class CameraController(
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var requestBuilder: CaptureRequest.Builder? = null
+    private var fixedPhysicalId: String? = null
+
+    private var zoomRange: Range<Float>? = null
+    private var activeArray: Rect? = null
+    private var maxDigitalZoom = 1f
+    private var requestedZoom = 1f
+
     private var lastOis = Int.MIN_VALUE
     private var lastVs = Int.MIN_VALUE
+    private var lastActivePhysical: String? = null
+    private var lastZoom = Float.NaN
 
     @SuppressLint("MissingPermission") // 권한은 MainActivity에서 받은 뒤에만 서비스가 시작된다
-    fun open(config: StreamConfig, target: Surface, stab: ResolvedStabilization) {
+    fun open(config: StreamConfig, target: CameraTarget, surface: Surface, stab: ResolvedStabilization) {
         val manager = context.getSystemService(CameraManager::class.java)
-        val chars = manager.getCameraCharacteristics(config.cameraId)
+        val chars = manager.getCameraCharacteristics(target.openId)
         val fpsRange = pickFpsRange(chars, config.fps)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        }
+        activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        requestedZoom = config.zoom
 
-        manager.openCamera(config.cameraId, executor, object : CameraDevice.StateCallback() {
+        manager.openCamera(target.openId, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 device = camera
                 try {
-                    createSession(camera, config, target, stab, fpsRange)
+                    createSession(camera, config, surface, stab, fpsRange, target.physicalId)
                 } catch (e: Exception) {
                     listener.onCameraError("세션 생성 실패: ${e.message}")
                 }
@@ -78,12 +103,13 @@ class CameraController(
     private fun createSession(
         camera: CameraDevice,
         config: StreamConfig,
-        target: Surface,
+        surface: Surface,
         stab: ResolvedStabilization,
         fpsRange: Range<Int>,
+        physicalId: String?,
     ) {
-        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-            addTarget(target)
+        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(surface)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
@@ -94,8 +120,11 @@ class CameraController(
             )
             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab.videoMode)
         }
+        // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
+        if (physicalId == null) applyZoom(builder, requestedZoom)
 
-        val output = OutputConfiguration(target)
+        val output = OutputConfiguration(surface)
+        if (physicalId != null) output.setPhysicalCameraId(physicalId)
         if (config.hdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             output.dynamicRangeProfile = DynamicRangeProfiles.HLG10
         }
@@ -107,23 +136,94 @@ class CameraController(
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
+                    requestBuilder = builder
+                    fixedPhysicalId = physicalId
                     try {
-                        s.setRepeatingRequest(request.build(), captureCallback, handler)
+                        s.setRepeatingRequest(builder.build(), captureCallback, handler)
                     } catch (e: Exception) {
                         listener.onCameraError("반복 요청 실패: ${e.message}")
                     }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    listener.onCameraError(
-                        "세션 구성 실패: 이 해상도/fps/안정화/HDR 조합을 기기가 지원하지 않을 수 있음",
-                    )
+                    if (physicalId != null) {
+                        retryWithoutPhysical(camera, config, surface, stab, fpsRange, physicalId)
+                    } else {
+                        listener.onCameraError(
+                            "세션 구성 실패: 이 해상도/fps/안정화/HDR 조합을 기기가 지원하지 않을 수 있음",
+                        )
+                    }
                 }
             },
         )
         // 안정화·fps는 세션 생성 시점에 정해지는 HAL이 많아 세션 파라미터로도 넘긴다
-        sessionConfig.sessionParameters = request.build()
+        sessionConfig.sessionParameters = builder.build()
+
+        // Android 12+는 세션을 만들기 전에 지원 여부를 물어볼 수 있다
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val supported = runCatching { camera.isSessionConfigurationSupported(sessionConfig) }.getOrDefault(true)
+            if (!supported) {
+                retryWithoutPhysical(camera, config, surface, stab, fpsRange, physicalId)
+                return
+            }
+        }
         camera.createCaptureSession(sessionConfig)
+    }
+
+    private fun retryWithoutPhysical(
+        camera: CameraDevice,
+        config: StreamConfig,
+        surface: Surface,
+        stab: ResolvedStabilization,
+        fpsRange: Range<Int>,
+        physicalId: String,
+    ) {
+        listener.onCameraNotice(
+            "이 기기는 렌즈 $physicalId 고정을 허용하지 않아 자동 렌즈(줌 배율)로 대체합니다",
+        )
+        try {
+            createSession(camera, config, surface, stab, fpsRange, null)
+        } catch (e: Exception) {
+            listener.onCameraError("세션 재생성 실패: ${e.message}")
+        }
+    }
+
+    /** 줌 적용. 실제 적용된 배율을 돌려준다. */
+    private fun applyZoom(builder: CaptureRequest.Builder, zoom: Float): Float {
+        val range = zoomRange
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && range != null) {
+            val z = zoom.coerceIn(range.lower, range.upper)
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+            return z
+        }
+        // 구형 방식: 센서 영역을 잘라 디지털 줌 (1배 미만 불가)
+        val array = activeArray ?: return 1f
+        val z = zoom.coerceIn(1f, maxOf(1f, maxDigitalZoom))
+        val w = (array.width() / z).toInt()
+        val h = (array.height() / z).toInt()
+        val left = array.left + (array.width() - w) / 2
+        val top = array.top + (array.height() - h) / 2
+        builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
+        return z
+    }
+
+    /** 스트리밍 중 줌 변경. 세션을 다시 만들지 않고 반복 요청만 바꾼다. */
+    fun setZoom(zoom: Float) {
+        handler.post {
+            requestedZoom = zoom
+            val builder = requestBuilder ?: return@post
+            val s = session ?: return@post
+            if (fixedPhysicalId != null) {
+                listener.onCameraNotice("렌즈가 고정되어 있어 줌을 바꿀 수 없습니다 (자동 렌즈로 바꾸면 줌 가능)")
+                return@post
+            }
+            applyZoom(builder, zoom)
+            try {
+                s.setRepeatingRequest(builder.build(), captureCallback, handler)
+            } catch (e: Exception) {
+                listener.onCameraError("줌 변경 실패: ${e.message}")
+            }
+        }
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -143,6 +243,25 @@ class CameraController(
                 )
             }
 
+            val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1f
+            } else {
+                1f
+            }
+            // 논리 카메라가 지금 어느 물리 렌즈로 찍고 있는지 (줌에 따라 바뀜)
+            val active = fixedPhysicalId ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            if (active != lastActivePhysical || lastZoom.isNaN() || abs(zoom - lastZoom) > 0.01f) {
+                lastActivePhysical = active
+                lastZoom = zoom
+                listener.onLensChanged(
+                    JSONObject()
+                        .put("type", "lens")
+                        .put("activePhysicalId", active ?: JSONObject.NULL)
+                        .put("fixed", fixedPhysicalId != null)
+                        .put("zoom", zoom.toDouble()),
+                )
+            }
+
             val meta = JSONObject()
                 .put("type", "frame")
                 .put("ptsUs", (result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L) / 1000L)
@@ -150,9 +269,8 @@ class CameraController(
                 .put("rollingShutterSkewNs", result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L)
                 .put("ois", ois)
                 .put("videoStab", vs)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.let { meta.put("zoom", it.toDouble()) }
-            }
+                .put("zoom", zoom.toDouble())
+            if (active != null) meta.put("physicalId", active)
             listener.onFrameMeta(meta)
         }
     }
@@ -176,8 +294,12 @@ class CameraController(
         runCatching { device?.close() }
         session = null
         device = null
+        requestBuilder = null
+        fixedPhysicalId = null
         lastOis = Int.MIN_VALUE
         lastVs = Int.MIN_VALUE
+        lastActivePhysical = null
+        lastZoom = Float.NaN
     }
 
     fun release() {
@@ -187,5 +309,24 @@ class CameraController(
 
     companion object {
         private const val TAG = "LB.Camera"
+
+        /**
+         * 요청(cameraId, physicalId)을 실제로 열 대상으로 바꾼다.
+         * - physicalId 없음 → cameraId 그대로
+         * - physicalId가 cameraId(또는 다른 논리 카메라)에 속한 렌즈 → 그 논리 카메라 + 물리 렌즈 지정
+         * - physicalId 자체가 바로 열리는 카메라 → 그 카메라를 직접
+         */
+        fun resolveTarget(manager: CameraManager, cameraId: String, physicalId: String?): CameraTarget {
+            if (physicalId.isNullOrEmpty() || physicalId == cameraId) return CameraTarget(cameraId, null)
+            val openable = manager.cameraIdList.toList()
+            fun physicalsOf(id: String): Set<String> =
+                runCatching { manager.getCameraCharacteristics(id).physicalCameraIds }.getOrDefault(emptySet())
+
+            if (physicalId in physicalsOf(cameraId)) return CameraTarget(cameraId, physicalId)
+            openable.firstOrNull { physicalId in physicalsOf(it) }?.let { return CameraTarget(it, physicalId) }
+            if (physicalId in openable) return CameraTarget(physicalId, null)
+            Log.w(TAG, "렌즈 $physicalId 를 찾지 못해 카메라 $cameraId 로 엽니다")
+            return CameraTarget(cameraId, null)
+        }
     }
 }
