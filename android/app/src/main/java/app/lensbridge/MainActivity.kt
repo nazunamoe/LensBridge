@@ -22,6 +22,8 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -70,6 +72,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
+        applySystemBars()
 
         scope.launch {
             StreamService.state.collect { state ->
@@ -99,6 +102,48 @@ class MainActivity : Activity() {
         } else {
             requestPermissions(requiredPermissions(), REQ_PERMS)
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applySystemBars() // 대화상자를 닫거나 앱으로 돌아오면 다시 숨긴다
+    }
+
+    private val prefs by lazy { getSharedPreferences("lensbridge", MODE_PRIVATE) }
+
+    /** 상태 바: 기본은 숨김 (설정에서 켤 수 있다). 숨겨도 위에서 쓸어내리면 잠깐 보인다. */
+    @Suppress("DEPRECATION")
+    private fun applySystemBars() {
+        val show = prefs.getBoolean(PREF_STATUS_BAR, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { c ->
+                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (show) c.show(WindowInsets.Type.statusBars()) else c.hide(WindowInsets.Type.statusBars())
+            }
+        } else if (show) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+    }
+
+    private fun showSettings() {
+        val labels = arrayOf("상태 바 표시")
+        val checked = booleanArrayOf(prefs.getBoolean(PREF_STATUS_BAR, false))
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("설정")
+            .setMultiChoiceItems(labels, checked) { _, which, on ->
+                when (which) {
+                    0 -> {
+                        prefs.edit().putBoolean(PREF_STATUS_BAR, on).apply()
+                        applySystemBars()
+                    }
+                }
+            }
+            .setPositiveButton("닫기", null)
+            .create()
+        dialog.window?.setGravity(Gravity.BOTTOM)
+        dialog.show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -187,6 +232,7 @@ class MainActivity : Activity() {
             else requestPermissions(requiredPermissions(), REQ_PERMS)
         }
         val dimButton = chip("화면 가리기") { showBlackout() }
+        val settingsButton = chip("설정") { showSettings() }
         aeAfButton = chip("AE/AF") { StreamService.active.value?.toggleAeAfLock() }
         aeAfButton.contentDescription = "초점과 노출 고정"
         resolution = chip("해상도") { showModes(false) }
@@ -296,7 +342,7 @@ class MainActivity : Activity() {
             })
         }
         val settingsRow = row(resolution, rate, quality)
-        val actions = row(statusView, aeAfButton, dimButton, toggleButton)
+        val actions = row(statusView, aeAfButton, dimButton, settingsButton, toggleButton)
         val top = strip(true).apply { addView(settingsRow) }
         val bottom = strip(false).apply {
             addView(lensInfo)
@@ -556,5 +602,6 @@ class MainActivity : Activity() {
         const val ACTION_START = "app.lensbridge.START"
         private const val REQ_PERMS = 1
         private const val ZOOM_STEP = 0.1f // 줌 슬라이더 한 칸
+        private const val PREF_STATUS_BAR = "showStatusBar"
     }
 }
