@@ -1,0 +1,65 @@
+# LensBridge
+
+안드로이드 폰 카메라를 **USB 디버깅(ADB)** 으로 OBS에 연결하는 개인용 카메라 앱.
+DroidCam이 쓰지 않는 **OIS / EIS(손떨림 보정)** 를 켜고, 폰 하드웨어 인코더로 만든
+고비트레이트 HEVC 영상을 OBS 소스로 바로 가져오는 것이 목표다.
+
+> 상태: **초안(Phase 0~1)**. 구조와 프로토콜을 잡은 단계이며 실기기 검증 전이다.
+
+## 구성
+
+```
+LensBridge/
+├── android/      폰 앱 (Kotlin, Camera2, MediaCodec)
+├── obs-plugin/   OBS 소스 플러그인 (C++17, libobs, FFmpeg)
+├── tools/        검증용 PC 수신기 (Python, OBS 없이 스트림 확인)
+└── docs/         프로토콜 명세
+```
+
+```
+[폰] Camera2 ──surface──▶ MediaCodec(HEVC) ──▶ LocalServerSocket "lensbridge"
+                                                  │  adb forward tcp:27183 localabstract:lensbridge
+[PC] OBS 플러그인 ◀── TCP 127.0.0.1:27183 ◀───────┘
+       └─ FFmpeg 디코드 ─▶ obs_source_output_video
+```
+
+## 안정화 모드
+
+| 모드 | 값 | 내용 |
+| --- | --- | --- |
+| 끔 | `off` | 삼각대·짐벌용. 지연·크롭 없음 |
+| OIS만 | `ois` | `LENS_OPTICAL_STABILIZATION_MODE_ON` |
+| OIS + 프리뷰 EIS | `preview` | Android 13+, `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` |
+| OIS + 비디오 EIS | `video` | `CONTROL_VIDEO_STABILIZATION_MODE_ON` (지연 증가) |
+
+기기가 지원하지 않는 모드는 자동으로 한 단계 낮춰 적용하고, 실제 적용 결과(`CaptureResult`)를
+제어 채널로 PC에 알려 준다.
+
+## 빠른 시작 (Phase 0 검증)
+
+1. `android/` 를 Android Studio로 열어 폰에 설치하고, 앱을 한 번 실행해 카메라 권한을 허용한다.
+2. PC에 platform-tools(adb)와 Python 3를 준비한다.
+3. 폰을 USB로 연결하고 USB 디버깅을 켠 뒤:
+
+```bash
+python tools/lb_receive.py --probe                 # 카메라별 OIS/EIS 지원 목록만 출력
+python tools/lb_receive.py --stab preview -o test.h265 --seconds 10
+ffplay test.h265                                   # 흔들림 비교
+```
+
+`--stab off / ois / preview / video` 로 바꿔 가며 같은 동작을 찍어 비교하면 된다.
+
+## OBS 플러그인 빌드
+
+[obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate) 방식의 CMake 프로젝트다.
+자세한 내용은 [`obs-plugin/README.md`](obs-plugin/README.md).
+
+## 로드맵
+
+- [x] Phase 0: 기능 탐지 + 안정화 모드별 스트림 (Python 수신기로 확인)
+- [ ] Phase 1: OBS 소스 플러그인 MVP (1080p60 HEVC, 자동 adb 연결)
+- [ ] Phase 2: 4K30 / 10비트 HLG, 렌즈 전환·초점·노출 원격 제어, 폰 마이크
+- [ ] Phase 3: PC측 자이로 보정 필터 (meta 채널의 자이로·OIS 샘플 사용)
+- [ ] Phase 4: 와이파이 연결, 멀티 폰
+
+설계 문서: Claude Docs "LensBridge — 안드로이드 고화질 OBS 카메라 앱 설계"

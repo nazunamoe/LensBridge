@@ -1,0 +1,31 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/captures/
+*.apk
+*.aab
+
+# OBS plugin / CMake
+obs-plugin/build*/
+obs-plugin/.deps/
+CMakeUserPresets.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Captures
+*.h264
+*.h265
+*.hevc
+*.mp4
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
