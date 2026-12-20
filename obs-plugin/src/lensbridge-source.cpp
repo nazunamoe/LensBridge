@@ -31,6 +31,12 @@ using namespace lensbridge;
 
 namespace {
 
+// 연결 감시 기준
+constexpr int64_t kSwitchStallMs = 20000; // 시작·렌즈 전환 중: 카메라를 닫고 여느라 영상이 끊길 수 있다
+constexpr int64_t kVideoStallMs = 8000;   // 평소: 이만큼 영상이 없으면 다시 연결
+constexpr int64_t kPongTimeoutMs = 8000;  // ping은 2초마다. 응답이 이만큼 없으면 폰 앱이 멈춘 것으로 본다
+constexpr int64_t kMaxLagNs = 500000000;  // 받은 영상이 0.5초 넘게 밀리면 다음 키프레임까지 버린다
+
 /**
  * adb 경로 결정: 사용자가 지정했으면 그대로, 비어 있으면 플러그인에 동봉한 adb
  * (data/obs-plugins/lensbridge/adb/), 그것도 없으면 PATH의 adb.
@@ -67,13 +73,14 @@ struct Settings {
 	std::string stabilization = "preview";
 	bool ois_with_eis = true;
 	bool hdr = false;
+	bool hw_decode = true;
 
 	bool same_stream(const Settings &o) const
 	{
 		return adb_path == o.adb_path && serial == o.serial && port == o.port &&
 		       width == o.width && height == o.height && fps == o.fps &&
 		       codec == o.codec && bitrate_kbps == o.bitrate_kbps && stabilization == o.stabilization &&
-		       ois_with_eis == o.ois_with_eis && hdr == o.hdr;
+		       ois_with_eis == o.ois_with_eis && hdr == o.hdr && hw_decode == o.hw_decode;
 	}
 };
 
@@ -158,6 +165,7 @@ public:
 		s.stabilization = obs_data_get_string(data, "stabilization");
 		s.ois_with_eis = obs_data_get_bool(data, "ois_with_eis");
 		s.hdr = obs_data_get_bool(data, "hdr");
+		s.hw_decode = obs_data_get_bool(data, "hw_decode");
 		Settings old;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -176,16 +184,20 @@ public:
 					obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
 					obs_data_set_string(cmd.d, "physicalCameraId", s.physical_id.c_str());
 				}
+				if (lens_changed)
+					switch_until_ms_ = now_ms() + kSwitchStallMs; // 렌즈 전환 중에는 영상이 몇 초 끊길 수 있다
 				if (send_control(obs_data_get_json(cmd.d)))
 					return;
 			}
 		}
+		set_end_reason("설정 변경");
 		generation_++;
 		interrupt();
 	}
 
 	void reconnect()
 	{
+		set_end_reason("다시 연결 버튼");
 		generation_++;
 		interrupt();
 	}
@@ -208,6 +220,16 @@ private:
 		return !stopping_ && generation_.load() == gen;
 	}
 
+	static int64_t now_ms() { return int64_t(os_gettime_ns() / 1000000); }
+
+	/** 세션이 끝난 첫 번째 이유만 남긴다 (뒤따르는 소켓 오류가 덮어쓰지 않게). */
+	void set_end_reason(const char *reason)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (end_reason_.empty())
+			end_reason_ = reason;
+	}
+
 	void set_status(const std::string &text)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -221,6 +243,9 @@ private:
 	void handle_control(const std::string &line);
 	bool send_control(const std::string &json);
 	void output_frame(const AVFrame *frame, int64_t pts_us);
+	bool recv_video(void *data, size_t len, uint64_t gen);
+	bool should_skip(const PacketHeader &h);
+	void log_phone_line(int64_t epoch, int64_t seq, const char *line);
 
 	obs_source_t *source_;
 	std::mutex mutex_; // settings_, status_, caps_json_
@@ -245,6 +270,19 @@ private:
 	int64_t ts_offset_ns_ = 0;
 	bool ts_anchored_ = false;
 	bool warned_format_ = false;
+
+	// 연결 감시
+	std::atomic<int64_t> last_pong_ms_{0};
+	std::atomic<int64_t> switch_until_ms_{0}; // 이 시각까지는 영상이 끊겨도 오래 기다린다 (시작·렌즈 전환)
+	std::string end_reason_;                  // mutex_
+	// 폰 로그 중복 방지 (control 스레드)
+	int64_t log_epoch_ = -1;
+	int64_t log_seq_ = 0;
+	// 밀린 영상 버리기
+	int64_t lag_base_ns_ = 0;
+	bool lag_base_set_ = false;
+	bool skip_to_key_ = false;
+	int64_t skipped_ = 0;
 };
 
 // ------------------------------------------------------------------ 연결·세션
@@ -324,39 +362,61 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		obs_data_set_string(start.d, "stabilization", s.stabilization.c_str());
 		obs_data_set_bool(start.d, "oisWithEis", s.ois_with_eis);
 		obs_data_set_bool(start.d, "hdr", s.hdr);
+		switch_until_ms_ = now_ms() + kSwitchStallMs;
 		send_control(obs_data_get_json(start.d));
 
+		last_pong_ms_ = now_ms();
 		control_thread_ = std::thread(&LensBridgeSource::control_main, this, gen);
 
 		const bool hevc = s.codec != "h264";
 		if (video_.connect("127.0.0.1", uint16_t(s.port), 2000) && video_.send_all(&kChannelVideo, 1) &&
-		    decoder_.open(hevc)) {
-			video_.set_recv_timeout(20000); // 렌즈 전환 중 카메라를 닫고 여는 동안 영상이 몇 초 끊길 수 있다
+		    decoder_.open(hevc, s.hw_decode)) {
+			// 1초마다 깨어나 멈춤 여부를 본다 (시작·렌즈 전환 중에는 더 오래 기다린다)
+			video_.set_recv_timeout(1000);
 			ts_anchored_ = false;
+			lag_base_set_ = false;
+			skip_to_key_ = false;
+			skipped_ = 0;
 
-			LB_LOG(LOG_INFO, "스트림 수신 시작 (%s %dx%d@%d, 안정화 %s)", s.codec.c_str(), s.width,
-			       s.height, s.fps, s.stabilization.c_str());
+			LB_LOG(LOG_INFO, "스트림 수신 시작 (%s %dx%d@%d, 안정화 %s, 디코딩 %s)", s.codec.c_str(),
+			       s.width, s.height, s.fps, s.stabilization.c_str(),
+			       decoder_.hw_name().empty() ? (s.hw_decode ? "CPU (GPU 사용 불가)" : "CPU")
+							  : ("GPU " + decoder_.hw_name()).c_str());
 
 			std::vector<uint8_t> payload;
 			uint8_t header_buf[kHeaderSize];
 			while (!stopping_ && generation_.load() == gen) {
 				PacketHeader h;
-				if (!video_.recv_exact(header_buf, kHeaderSize) || !parse_header(header_buf, h))
+				if (!recv_video(header_buf, kHeaderSize, gen))
 					break;
+				if (!parse_header(header_buf, h)) {
+					set_end_reason("영상 헤더 오류");
+					break;
+				}
 				payload.resize(h.size);
-				if (h.size && !video_.recv_exact(payload.data(), h.size))
+				if (h.size && !recv_video(payload.data(), h.size, gen))
 					break;
 				if (h.config) {
 					decoder_.set_config(payload.data(), payload.size());
 					continue;
 				}
-				if (!decoder_.decode(payload.data(), payload.size(), h.pts_us, h.keyframe,
-						     [this](const AVFrame *f, int64_t pts) { output_frame(f, pts); })) {
-					LB_LOG(LOG_WARNING, "디코딩 오류, 재연결");
-					break;
+				if (should_skip(h))
+					continue;
+				if (decoder_.decode(payload.data(), payload.size(), h.pts_us, h.keyframe,
+						    [this](const AVFrame *f, int64_t pts) { output_frame(f, pts); }))
+					continue;
+				if (!decoder_.hw_name().empty() && decoder_.fallback_to_software()) {
+					// GPU 디코딩이 이 스트림을 못 다룬다 → CPU로 바꾸고 키프레임부터 다시
+					LB_LOG(LOG_WARNING, "GPU 디코딩 오류 → CPU 디코딩으로 전환");
+					skip_to_key_ = true;
+					send_control("{\"type\":\"requestKeyframe\"}");
+					continue;
 				}
+				set_end_reason("디코딩 오류");
+				break;
 			}
 		} else {
+			set_end_reason("영상 채널 연결·디코더 열기 실패");
 			set_status(T("Status.VideoFailed"));
 		}
 		ended_by_settings = generation_.load() != gen && !stopping_;
@@ -378,9 +438,83 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	video_.close();
 	decoder_.close();
 	adb.remove_forward(serial, uint16_t(s.port));
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!stopping_)
+			LB_LOG(LOG_INFO, "세션 종료: %s", end_reason_.empty() ? "알 수 없음" : end_reason_.c_str());
+		end_reason_.clear();
+	}
 	if (!ended_by_settings && !stopping_)
 		set_status(T("Status.Disconnected"));
 	return ended_by_settings;
+}
+
+/**
+ * 영상 소켓에서 len 바이트를 받는다. 1초마다 깨어나 멈춤을 확인하고, 받던 내용은 이어 받는다.
+ * 시작·렌즈 전환 중에는 kSwitchStallMs, 평소에는 kVideoStallMs 동안 아무것도 안 오면 끊는다.
+ */
+bool LensBridgeSource::recv_video(void *data, size_t len, uint64_t gen)
+{
+	char *p = static_cast<char *>(data);
+	int64_t last_data = now_ms();
+	while (len > 0) {
+		const int n = video_.recv_some(p, len);
+		if (n > 0) {
+			p += n;
+			len -= size_t(n);
+			last_data = now_ms();
+			continue;
+		}
+		if (n != -2) {
+			set_end_reason(n == 0 ? "폰이 영상 채널을 닫음" : "영상 채널 끊김");
+			return false;
+		}
+		if (stopping_ || generation_.load() != gen)
+			return false;
+		const int64_t now = now_ms();
+		const int64_t limit = now < switch_until_ms_.load() ? kSwitchStallMs : kVideoStallMs;
+		if (now - last_data >= limit) {
+			LB_LOG(LOG_WARNING, "영상이 %lld초 동안 오지 않음 → 다시 연결", (long long)((now - last_data) / 1000));
+			set_end_reason("영상 수신 멈춤");
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * 받은 영상이 실시간보다 많이 밀렸는지(디코딩이 못 따라감·USB 정체 뒤 몰려옴) 본다.
+ * 밀렸으면 다음 키프레임까지 버려서 지연이 쌓이지 않게 한다.
+ * 기준점은 지금까지 가장 덜 밀린 순간(벽시계 − pts의 최솟값)이다.
+ */
+bool LensBridgeSource::should_skip(const PacketHeader &h)
+{
+	const int64_t offset = int64_t(os_gettime_ns()) - h.pts_us * 1000;
+	if (!lag_base_set_ || offset < lag_base_ns_ || offset - lag_base_ns_ > 5000000000LL) {
+		// 처음이거나, 더 빠른 순간이거나, pts가 크게 뛰었으면(인코더 교체) 기준을 다시 잡는다
+		lag_base_ns_ = offset;
+		lag_base_set_ = true;
+	}
+	const int64_t lag = offset - lag_base_ns_;
+	if (skip_to_key_) {
+		if (!h.keyframe) {
+			skipped_++;
+			return true;
+		}
+		skip_to_key_ = false;
+		LB_LOG(LOG_INFO, "밀린 영상 %lld프레임을 버리고 키프레임부터 다시 재생", (long long)skipped_);
+		skipped_ = 0;
+		lag_base_ns_ = offset; // 따라잡은 시점을 새 기준으로
+		return false;
+	}
+	if (lag > kMaxLagNs && !h.keyframe) {
+		LB_LOG(LOG_WARNING, "영상이 %lld ms 밀림 → 다음 키프레임까지 건너뜀", (long long)(lag / 1000000));
+		skip_to_key_ = true;
+		skipped_ = 1;
+		send_control("{\"type\":\"requestKeyframe\"}");
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -435,9 +569,18 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 				}
 				obs_data_array_release(cams);
 				obs_data_release(device);
+				obs_data_t *app = obs_data_get_obj(msg.d, "app");
+				if (app) {
+					LB_LOG(LOG_INFO, "폰 앱 버전 %s (빌드 %lld)", obs_data_get_string(app, "versionName"),
+					       obs_data_get_int(app, "versionCode"));
+					obs_data_release(app);
+				}
 
 				LB_LOG(LOG_DEBUG, "capabilities: %s", line.c_str());
 				control_.set_recv_timeout(1000);
+				// 지난번에 받은 데까지 알려 주고, 그 뒤 폰 로그(끊겨 있던 동안 포함)를 받는다
+				send_control("{\"type\":\"getLogs\",\"epoch\":" + std::to_string(log_epoch_) +
+					     ",\"after\":" + std::to_string(log_seq_) + "}");
 				set_status(T("Status.Connected"));
 				return true;
 			}
@@ -462,8 +605,11 @@ void LensBridgeSource::control_main(uint64_t gen)
 	std::string line;
 	while (!stopping_ && generation_.load() == gen) {
 		const int r = control_reader_->next(line);
-		if (r < 0)
+		if (r < 0) {
+			if (generation_.load() == gen)
+				set_end_reason("제어 채널 끊김 (폰 앱 종료·USB 끊김)");
 			break;
+		}
 		if (r == 1)
 			handle_control(line);
 
@@ -471,8 +617,16 @@ void LensBridgeSource::control_main(uint64_t gen)
 		if (now - last_ping > std::chrono::seconds(2)) {
 			last_ping = now;
 			const std::string ping = "{\"type\":\"ping\",\"t\":" + std::to_string(os_gettime_ns() / 1000) + "}";
-			if (!send_control(ping))
+			if (!send_control(ping)) {
+				set_end_reason("제어 채널 전송 실패");
 				break;
+			}
+		}
+		const int64_t silent = now_ms() - last_pong_ms_.load();
+		if (silent > kPongTimeoutMs) {
+			LB_LOG(LOG_WARNING, "폰이 %lld초 동안 ping에 응답하지 않음 → 다시 연결", (long long)(silent / 1000));
+			set_end_reason("폰 응답 없음 (ping)");
+			break;
 		}
 	}
 	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
@@ -485,7 +639,20 @@ void LensBridgeSource::handle_control(const std::string &line)
 		return;
 	const std::string type = obs_data_get_string(msg.d, "type");
 
-	if (type == "started") {
+	if (type == "log") {
+		log_phone_line(obs_data_get_int(msg.d, "epoch"), obs_data_get_int(msg.d, "seq"),
+			       obs_data_get_string(msg.d, "line"));
+	} else if (type == "logs") {
+		const int64_t epoch = obs_data_get_int(msg.d, "epoch");
+		obs_data_array_t *lines = obs_data_get_array(msg.d, "lines");
+		for (size_t i = 0; lines && i < obs_data_array_count(lines); i++) {
+			obs_data_t *l = obs_data_array_item(lines, i);
+			log_phone_line(epoch, obs_data_get_int(l, "seq"), obs_data_get_string(l, "line"));
+			obs_data_release(l);
+		}
+		obs_data_array_release(lines);
+	} else if (type == "started") {
+		switch_until_ms_ = 0;
 		obs_data_t *applied = obs_data_get_obj(msg.d, "applied");
 		if (applied) {
 			LB_LOG(LOG_INFO, "폰 적용 설정: %s", obs_data_get_json(applied));
@@ -495,6 +662,7 @@ void LensBridgeSource::handle_control(const std::string &line)
 		LB_LOG(LOG_INFO, "실제 적용된 안정화: OIS=%s, EIS=%s", obs_data_get_bool(msg.d, "ois") ? "on" : "off",
 		       obs_data_get_string(msg.d, "videoMode"));
 	} else if (type == "lens") {
+		switch_until_ms_ = 0;
 		char buf[96];
 		const char *active = obs_data_get_string(msg.d, "activePhysicalId");
 		snprintf(buf, sizeof(buf), "%s %s%s · %.2fx", T("Status.Lens"), *active ? active : "-",
@@ -520,6 +688,7 @@ void LensBridgeSource::handle_control(const std::string &line)
 			 lens.c_str());
 		set_status(buf);
 	} else if (type == "pong") {
+		last_pong_ms_ = now_ms();
 		const long long rtt_us = (long long)(os_gettime_ns() / 1000) - obs_data_get_int(msg.d, "t");
 		if (rtt_us > 50000)
 			LB_LOG(LOG_DEBUG, "control 왕복 %lld ms", rtt_us / 1000);
@@ -527,6 +696,19 @@ void LensBridgeSource::handle_control(const std::string &line)
 		LB_LOG(LOG_WARNING, "폰 오류: %s", obs_data_get_string(msg.d, "message"));
 		set_status(std::string(T("Status.PhoneError")) + ": " + obs_data_get_string(msg.d, "message"));
 	}
+}
+
+/** 폰 로그 한 줄을 OBS 로그로. 재연결 때 getLogs로 다시 받은 줄은 건너뛴다. */
+void LensBridgeSource::log_phone_line(int64_t epoch, int64_t seq, const char *line)
+{
+	if (epoch != log_epoch_) { // 폰 앱이 다시 시작됐다
+		log_epoch_ = epoch;
+		log_seq_ = 0;
+	}
+	if (seq <= log_seq_)
+		return;
+	log_seq_ = seq;
+	LB_LOG(LOG_INFO, "[폰] %s", line);
 }
 
 bool LensBridgeSource::send_control(const std::string &json)
@@ -735,6 +917,8 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_set_long_description(ois_eis, T("OisWithEis.Description"));
 
 	obs_properties_add_bool(props, "hdr", T("Hdr"));
+	obs_property_t *hw = obs_properties_add_bool(props, "hw_decode", T("HwDecode"));
+	obs_property_set_long_description(hw, T("HwDecode.Description"));
 
 	obs_properties_add_path(props, "adb_path", T("AdbPath"), OBS_PATH_FILE, "adb (adb adb.exe)", nullptr);
 	obs_properties_add_int(props, "port", T("Port"), 1024, 65535, 1);
@@ -785,6 +969,7 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "stabilization", "preview");
 	obs_data_set_default_bool(settings, "ois_with_eis", true);
 	obs_data_set_default_bool(settings, "hdr", false);
+	obs_data_set_default_bool(settings, "hw_decode", true);
 }
 
 void lensbridge_register_source()
