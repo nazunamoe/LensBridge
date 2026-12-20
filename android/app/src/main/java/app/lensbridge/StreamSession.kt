@@ -340,9 +340,10 @@ class StreamSession(
      * 같은 카메라 안에서 렌즈·미리보기만 바뀌면 카메라를 연 채로 세션만 새로 만든다.
      * 카메라를 닫고 여는 것은 몇 초씩 걸리고 기기에 따라 멈추기도 해서 가능하면 피한다.
      */
-    private fun openCamera(config: StreamConfig, reopen: Boolean = false) {
+    private fun openCamera(requested: StreamConfig, reopen: Boolean = false) {
         val enc = encoder ?: return
         val old = camera
+        var config = requested
         current = config
         pending = null
         lens.value = LensState(id = config.cameraId, message = "카메라 전환 중…")
@@ -350,6 +351,12 @@ class StreamSession(
         try {
             val manager = context.getSystemService(CameraManager::class.java)
             val target = CameraController.resolveTarget(manager, config.cameraId, config.physicalCameraId)
+            target.missingPhysicalId?.let { missing ->
+                // PC에 저장된 렌즈가 이 기기에 없다 (다른 폰에서 고른 렌즈 등) → 자동 렌즈로
+                config = config.copy(physicalCameraId = null)
+                current = config
+                onCameraNotice("렌즈 $missing 이(가) 카메라 ${config.cameraId}에 없어 자동 렌즈로 엽니다. OBS에서 렌즈를 다시 골라 주세요")
+            }
             val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
             val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null

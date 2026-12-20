@@ -57,6 +57,8 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
   그 아래는 크롭 디지털 줌, 1배 미만 불가). `setZoom` 으로 스트리밍 중 세션을 끊지 않고 바꾼다.
 - `physicalCameraId`: 논리 카메라 `cameraId` 안의 물리 렌즈로 고정 (`OutputConfiguration.setPhysicalCameraId`).
   기기가 거부하면 고정 없이 다시 열고 `notice` 로 알린다. 고정 중에는 줌을 바꾸지 않는다.
+  `physicalCameraId` 가 `cameraId` 에 속한 렌즈가 아니면(다른 폰에서 고른 렌즈 등) 다른 카메라를 찾지 않고
+  `cameraId` 를 자동 렌즈로 열며 `notice` 로 알린다.
 
 ### 폰 → PC
 

@@ -24,7 +24,8 @@ import kotlin.math.abs
 import org.json.JSONObject
 
 /** 실제로 열 카메라: 논리 카메라 ID + (선택) 그 안의 물리 렌즈 ID */
-data class CameraTarget(val openId: String, val physicalId: String?)
+/** @param missingPhysicalId 요청한 렌즈가 이 기기에 없어 자동 렌즈로 바꿨을 때 그 렌즈 ID */
+data class CameraTarget(val openId: String, val physicalId: String?, val missingPhysicalId: String? = null)
 
 /**
  * Camera2로 인코더 Surface 하나에 영상을 흘려보낸다.
@@ -451,19 +452,16 @@ class CameraController(
         /**
          * 요청(cameraId, physicalId)을 실제로 열 대상으로 바꾼다.
          * - physicalId 없음 → cameraId 그대로
-         * - physicalId가 cameraId(또는 다른 논리 카메라)에 속한 렌즈 → 그 논리 카메라 + 물리 렌즈 지정
-         * - physicalId 자체가 바로 열리는 카메라 → 그 카메라를 직접
+         * - physicalId가 cameraId에 속한 렌즈 → 그 논리 카메라 + 물리 렌즈 지정
+         * - 속하지 않음 → cameraId의 자동 렌즈. 폰을 바꿔 끼우면 PC에 저장된 렌즈 ID가 새 폰에서는
+         *   다른 카메라(예: 전면)의 ID일 수 있어서, 엉뚱한 카메라를 열지 않고 요청한 카메라를 자동 렌즈로 연다.
          */
         fun resolveTarget(manager: CameraManager, cameraId: String, physicalId: String?): CameraTarget {
             if (physicalId.isNullOrEmpty()) return CameraTarget(cameraId, null)
-            val openable = manager.cameraIdList.toList()
-            fun physicalsOf(id: String): Set<String> =
-                runCatching { manager.getCameraCharacteristics(id).physicalCameraIds }.getOrDefault(emptySet())
-
-            if (physicalId in physicalsOf(cameraId)) return CameraTarget(cameraId, physicalId)
-            openable.firstOrNull { physicalId in physicalsOf(it) }?.let { return CameraTarget(it, physicalId) }
-            if (physicalId in openable) return CameraTarget(physicalId, null)
-            throw IllegalArgumentException("렌즈 $physicalId 를 찾을 수 없습니다")
+            val physicals = runCatching { manager.getCameraCharacteristics(cameraId).physicalCameraIds }
+                .getOrDefault(emptySet())
+            return if (physicalId in physicals) CameraTarget(cameraId, physicalId)
+            else CameraTarget(cameraId, null, missingPhysicalId = physicalId)
         }
     }
 }
