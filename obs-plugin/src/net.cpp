@@ -76,6 +76,9 @@ bool TcpSocket::connect(const std::string &host, uint16_t port, int timeout_ms)
 	}
 
 	// 논블로킹으로 접속해 타임아웃을 건 뒤 블로킹으로 되돌린다
+	if (recv_buffer_ > 0)
+		setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&recv_buffer_), sizeof(recv_buffer_));
+
 #ifdef _WIN32
 	u_long nb = 1;
 	ioctlsocket(s, FIONBIO, &nb);

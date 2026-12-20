@@ -23,6 +23,8 @@ public:
 	int recv_some(void *data, size_t len);
 	void set_recv_timeout(int ms);
 	void set_nodelay();
+	/** connect 전에 부르면 받기 버퍼 크기를 정한다 (큰 키프레임이 몰려도 폰 쪽 쓰기가 막히지 않게). */
+	void set_recv_buffer(int bytes) { recv_buffer_ = bytes; }
 	/** 다른 스레드에서 막혀 있는 recv를 깨운다. */
 	void shutdown();
 	void close();
@@ -30,6 +32,7 @@ public:
 
 private:
 	intptr_t fd_ = -1;
+	int recv_buffer_ = 0;
 };
 
 } // namespace lensbridge

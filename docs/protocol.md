@@ -45,6 +45,8 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"stop"}
 {"type":"requestKeyframe"}
 {"type":"setBitrate","bitrateKbps":20000}
+{"type":"reconfigure","cameraId":"0","physicalCameraId":"","zoom":1.0,"width":3840,"height":2160,"fps":30,
+ "codec":"h264","bitrateKbps":50000,"stabilization":"video","oisWithEis":true,"hdr":false}
 {"type":"setZoom","zoom":0.6}
 {"type":"ping","t":123456789}
 {"type":"getLogs","epoch":1734650000000,"after":42}
@@ -86,6 +88,10 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 `lock` 이면 초점을 그 자리에 두고 노출이 자리 잡으면 고정한다(AE_LOCK). `setAeAfLock` 은 지금 상태 그대로 고정·해제,
 `resetFocus` 는 화면 전체 자동으로 되돌린다. 폰은 바뀔 때마다 `focus` 로 알린다(x·y가 없으면 자동).
 렌즈를 바꾸거나 카메라를 다시 열어도 지점·고정을 이어 간다 (고정은 새 렌즈의 노출이 자리 잡은 뒤).
+
+재구성: `capabilities.liveReconfig` 가 true면 PC는 해상도·FPS·비트레이트·안정화·HDR이 바뀔 때 다시 연결하지 않고
+`reconfigure` 를 보낸다. 폰은 비트레이트만 바뀌었으면 바로 적용하고, 나머지는 연결을 유지한 채 인코더·카메라만 새로 만든다
+(새 SPS/PPS → 키프레임 순서로 보내고, 첫 프레임이 나오면 `started` 를 다시 보낸다). 코덱을 바꾸려면 다시 연결한다.
 
 진단 로그: 폰 앱은 최근 로그 300줄을 메모리에 둔다. `epoch` 는 앱 프로세스가 시작된 시각(ms)으로,
 바뀌면 줄 번호(`seq`)가 1부터 다시 시작한다. PC는 연결할 때 지난번에 받은 `epoch`·`seq` 를 `getLogs` 로
