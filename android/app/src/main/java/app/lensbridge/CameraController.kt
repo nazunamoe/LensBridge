@@ -2,6 +2,7 @@ package app.lensbridge
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.PointF
 import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -12,6 +13,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
@@ -48,6 +50,9 @@ class CameraController(
 
         /** 미리보기와 함께 출력하는 세션이 몇 프레임 뒤 멈췄다 (일부 기기의 물리 렌즈 고정에서 발생). */
         fun onPreviewStall() {}
+
+        /** 초점·노출 지점(출력 영상 기준 0~1, 없으면 자동)이나 AE/AF 고정 상태가 바뀌었다. */
+        fun onFocusChanged(point: PointF?, locked: Boolean) {}
     }
 
     /** 마지막 캡처 결과 시각. 미리보기 동시 출력 세션이 멈췄는지 보는 데 쓴다. */
@@ -84,6 +89,21 @@ class CameraController(
     private var lastActivePhysical: String? = null
     private var lastZoom = Float.NaN
 
+    // ---- 초점·노출 (카메라 스레드에서만 바꾼다)
+    private var outputAspect = 16f / 9f
+    private var maxAfRegions = 0
+    private var maxAeRegions = 0
+    private var canFocus = false // 고정 초점 렌즈(전면 등)는 AF가 없다
+    private var legacyCrop: Rect? = null // API 29 크롭 줌일 때 지금 보이는 센서 영역
+    /** 사용자가 고른 지점 (출력 영상 기준 0~1). null이면 화면 전체 자동. */
+    private var focusPoint: PointF? = null
+    /** 사용자가 AE/AF 고정을 원함 */
+    private var wantLock = false
+    private var afScanning = false // 지점에 한 번 맞추는 중 (AF_MODE_AUTO + 트리거)
+    private var afScanStartMs = 0L
+    private var aeLocked = false
+    private var aeLockPendingMs = 0L // 노출이 자리 잡으면 고정하려고 기다리는 중 (0이면 아님)
+
     /**
      * openCamera는 카메라 서비스가 이전 카메라를 다 닫을 때까지 호출 스레드를 붙잡을 수 있어서
      * 이 컨트롤러의 handler(카메라 전용 스레드)에서 연다. 호출한 쪽은 바로 돌아간다.
@@ -109,6 +129,11 @@ class CameraController(
         }
         activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        canFocus = (chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f &&
+            chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
+        if (config.height > 0) outputAspect = config.width.toFloat() / config.height
         requestedZoom = config.zoom
         openedSurface = surface
         openedStab = stab
@@ -174,6 +199,10 @@ class CameraController(
             lastVs = Int.MIN_VALUE
             lastActivePhysical = null
             lastZoom = Float.NaN
+            afAutoMode = false
+            afScanning = false
+            aeLocked = false
+            aeLockPendingMs = 0L
             stepStartMs = SystemClock.elapsedRealtime()
             try {
                 createSession(camera, config, surface, stab, fps, target.physicalId)
@@ -225,6 +254,7 @@ class CameraController(
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 if (stab.oisOn) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
@@ -233,7 +263,10 @@ class CameraController(
             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab.videoMode)
         }
         // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
+        defaultAfRegions = builder.get(CaptureRequest.CONTROL_AF_REGIONS)
+        defaultAeRegions = builder.get(CaptureRequest.CONTROL_AE_REGIONS)
         if (physicalId == null) applyZoom(builder, requestedZoom)
+        applyMetering(builder) // 지점만 넣는다 (고정은 세션이 시작된 뒤 노출이 자리 잡으면)
 
         val outputs = listOfNotNull(surface, view).map { target ->
             OutputConfiguration(target).apply {
@@ -259,6 +292,7 @@ class CameraController(
                         lastResultMs = SystemClock.elapsedRealtime()
                         s.setRepeatingRequest(builder.build(), captureCallback, handler)
                         if (view != null) watchStall(s, lastResultMs)
+                        resumeFocus() // 렌즈를 바꿔도 고른 지점·고정을 이어 간다
                     } catch (e: Exception) {
                         session = null
                         requestBuilder = null
@@ -314,6 +348,178 @@ class CameraController(
         }
     }
 
+    // ---------------------------------------------------------------- 초점·노출
+
+    /** AF를 지점 한 번 맞추기(AUTO)로 두는가. 아니면 연속 AF(CONTINUOUS_VIDEO). */
+    private var afAutoMode = false
+    /** 템플릿 기본 영역 (자동으로 되돌릴 때 쓴다) */
+    private var defaultAfRegions: Array<MeteringRectangle>? = null
+    private var defaultAeRegions: Array<MeteringRectangle>? = null
+
+    /**
+     * 지점에 초점·노출을 맞춘다 (출력 영상 기준 0~1). point가 null이면 화면 전체 자동으로 되돌린다.
+     * lock이면 맞춘 뒤 초점을 그 자리에 두고, 노출이 자리 잡으면 고정한다.
+     */
+    fun setFocus(point: PointF?, lock: Boolean) {
+        handler.post {
+            if (closed) return@post
+            focusPoint = point?.let { PointF(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f)) }
+            wantLock = lock
+            aeLocked = false
+            aeLockPendingMs = 0L
+            if (focusPoint == null && !lock) {
+                afScanning = false
+                afAutoMode = false
+                updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            } else {
+                startFocusScan()
+            }
+            DiagLog.i(TAG, "초점·노출: " + (focusPoint?.let { "지점 %.2f, %.2f".format(it.x, it.y) } ?: "자동") +
+                if (lock) " + 고정" else "")
+            notifyFocus()
+        }
+    }
+
+    /** 카메라를 새로 열 때 이전 카메라의 지점·고정을 넘겨받는다 (세션이 구성되면 다시 맞춘다). */
+    fun restoreFocus(point: PointF?, lock: Boolean) {
+        handler.post {
+            focusPoint = point
+            wantLock = lock
+        }
+    }
+
+    /** 지금 초점·밝기 그대로 고정하거나 푼다 (고른 지점은 그대로). */
+    fun setLock(lock: Boolean) {
+        handler.post {
+            if (closed || lock == wantLock) return@post
+            wantLock = lock
+            afScanning = false
+            aeLockPendingMs = 0L
+            if (lock) {
+                // 연속 AF에서 트리거를 보내면 지금 렌즈 위치에서 초점이 잠긴다. 노출은 바로 고정.
+                aeLocked = true
+                updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_START)
+            } else {
+                aeLocked = false
+                afAutoMode = false
+                updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            }
+            DiagLog.i(TAG, if (lock) "AE/AF 고정" else "AE/AF 고정 해제")
+            notifyFocus()
+        }
+    }
+
+    /** 세션을 새로 만든 뒤(렌즈 전환 등) 고른 지점·고정을 다시 적용한다. 고정은 새 렌즈 노출이 자리 잡은 뒤. */
+    private fun resumeFocus() {
+        if (focusPoint != null || wantLock) startFocusScan()
+    }
+
+    /** 지점에 한 번 초점을 맞추고(AUTO + 트리거), 고정을 원하면 노출이 자리 잡을 때 고정한다. */
+    private fun startFocusScan() {
+        val now = SystemClock.elapsedRealtime()
+        aeLocked = false
+        aeLockPendingMs = if (wantLock) now else 0L
+        if (canFocus) {
+            afScanning = true
+            afScanStartMs = now
+            afAutoMode = true
+            updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_START)
+        } else {
+            afScanning = false
+            updateRepeating(null)
+        }
+    }
+
+    /** 지금 상태로 반복 요청을 다시 건다. trigger가 있으면 그 AF 트리거를 한 번 보낸다. */
+    private fun updateRepeating(trigger: Int?) {
+        val b = requestBuilder ?: return
+        val s = session ?: return
+        b.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            if (afAutoMode && canFocus) CameraMetadata.CONTROL_AF_MODE_AUTO
+            else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+        )
+        applyMetering(b)
+        b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        try {
+            s.setRepeatingRequest(b.build(), captureCallback, handler)
+            if (trigger != null && canFocus) {
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+                s.capture(b.build(), captureCallback, handler)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
+        } catch (e: Exception) {
+            DiagLog.w(TAG, "초점·노출 요청 실패: ${e.message}")
+        }
+    }
+
+    /** 캡처 결과로 지점 맞추기가 끝났는지, 노출이 자리 잡았는지 본다. */
+    private fun handleFocusResult(request: CaptureRequest, result: CaptureResult) {
+        val now = SystemClock.elapsedRealtime()
+        if (afScanning && request.get(CaptureRequest.CONTROL_AF_MODE) == CameraMetadata.CONTROL_AF_MODE_AUTO) {
+            val st = result.get(CaptureResult.CONTROL_AF_STATE)
+            val locked = st == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                st == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            // 트리거 직후 결과에는 이전 상태가 남아 있을 수 있어 잠깐은 보지 않는다
+            if ((locked && now - afScanStartMs > AF_MIN_SCAN_MS) || now - afScanStartMs > AF_SCAN_TIMEOUT_MS) {
+                afScanning = false
+                if (!wantLock) {
+                    // 그 지점 기준으로 연속 AF를 이어 간다
+                    afAutoMode = false
+                    updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                }
+            }
+        }
+        if (aeLockPendingMs != 0L) {
+            val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+            val settled = ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED
+            val waited = now - aeLockPendingMs
+            if ((settled && waited > AE_SETTLE_MIN_MS) || waited > AE_SETTLE_MAX_MS) {
+                aeLockPendingMs = 0L
+                aeLocked = true
+                updateRepeating(null)
+            }
+        }
+    }
+
+    private fun notifyFocus() {
+        listener.onFocusChanged(focusPoint?.let { PointF(it.x, it.y) }, wantLock)
+    }
+
+    private fun applyMetering(b: CaptureRequest.Builder) {
+        val p = focusPoint
+        val region = p?.let { arrayOf(meteringRect(it)) }
+        if (maxAfRegions > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, region ?: defaultAfRegions)
+        if (maxAeRegions > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, region ?: defaultAeRegions)
+    }
+
+    /**
+     * 출력 영상 기준 지점(0~1)을 센서 영역 좌표로. 출력(16:9 등)은 보이는 센서 영역 가운데를 잘라 쓴다.
+     * CONTROL_ZOOM_RATIO를 쓰면 영역 좌표는 줌이 적용된 화면 기준이라 활성 영역 전체로 보면 된다.
+     */
+    private fun meteringRect(p: PointF): MeteringRectangle {
+        val array = activeArray ?: return MeteringRectangle(0, 0, 0, 0, 0)
+        val full = Rect(0, 0, array.width(), array.height())
+        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRange != null) full
+        else legacyCrop?.let { Rect(it.left - array.left, it.top - array.top, it.right - array.left, it.bottom - array.top) } ?: full
+        var vw = base.width().toFloat()
+        var vh = vw / outputAspect
+        if (vh > base.height()) {
+            vh = base.height().toFloat()
+            vw = vh * outputAspect
+        }
+        val cx = base.left + (base.width() - vw) / 2 + p.x * vw
+        val cy = base.top + (base.height() - vh) / 2 + p.y * vh
+        val half = vw / 16 // 보이는 폭의 1/8 크기 사각형
+        val l = (cx - half).toInt().coerceIn(0, full.right - 1)
+        val t = (cy - half).toInt().coerceIn(0, full.bottom - 1)
+        val r = (cx + half).toInt().coerceIn(l + 1, full.right)
+        val btm = (cy + half).toInt().coerceIn(t + 1, full.bottom)
+        return MeteringRectangle(l, t, r - l, btm - t, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+    }
+
     /** 줌 적용. 실제 적용된 배율을 돌려준다. */
     private fun applyZoom(builder: CaptureRequest.Builder, zoom: Float): Float {
         val range = zoomRange
@@ -329,6 +535,7 @@ class CameraController(
         val h = (array.height() / z).toInt()
         val left = array.left + (array.width() - w) / 2
         val top = array.top + (array.height() - h) / 2
+        legacyCrop = Rect(left, top, left + w, top + h)
         builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
         return z
     }
@@ -361,6 +568,7 @@ class CameraController(
         ) {
             if (closed || session !== this@CameraController.session) return
             lastResultMs = SystemClock.elapsedRealtime()
+            handleFocusResult(request, result)
             val ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) ?: -1
             val vs = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: -1
             if (ois != lastOis || vs != lastVs) {
@@ -448,6 +656,10 @@ class CameraController(
         private const val STALL_CHECK_MS = 1000L // 확인 간격 (첫 확인은 시작 1초 뒤)
         private const val STALL_MS = 1500L // 이만큼 프레임이 없으면 멈춘 것으로 본다
         private const val STALL_WATCH_MS = 10_000L // 시작 뒤 이 시간 동안만 지켜본다
+        private const val AF_MIN_SCAN_MS = 150L // 트리거 직후 이전 AF 상태를 무시하는 시간
+        private const val AF_SCAN_TIMEOUT_MS = 3_000L // 지점 맞추기를 이만큼 기다리면 끝난 것으로 본다
+        private const val AE_SETTLE_MIN_MS = 400L // 지점을 바꾼 뒤 노출이 새로 맞춰질 시간
+        private const val AE_SETTLE_MAX_MS = 1_500L
 
         /**
          * 요청(cameraId, physicalId)을 실제로 열 대상으로 바꾼다.

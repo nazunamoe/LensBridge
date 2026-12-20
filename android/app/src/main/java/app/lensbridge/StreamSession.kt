@@ -1,6 +1,7 @@
 package app.lensbridge
 
 import android.content.Context
+import android.graphics.PointF
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.LocalSocket
@@ -32,6 +33,8 @@ class StreamSession(
         val message: String = "", val ready: Boolean = false,
         val settings: StreamConfig? = null, val throttled: Boolean = false,
         val previewOff: Boolean = false, // 이 렌즈는 미리보기 없이 송출 중 (폰 화면에 안내를 덮는다)
+        val focusPoint: PointF? = null, // 초점·노출 지점 (출력 영상 기준 0~1), null이면 자동
+        val aeAfLocked: Boolean = false,
     )
     val lens = MutableStateFlow(LensState())
     private val thread = HandlerThread("lb-session").apply { start() }
@@ -64,6 +67,13 @@ class StreamSession(
     @Volatile
     private var camera: CameraController? = null
     private var current: StreamConfig? = null
+
+    // 초점·노출: 카메라를 다시 열어도(렌즈 전환 등) 이어 간다. 송출을 새로 시작하면 자동으로.
+    private var focusPoint: PointF? = null
+    private var aeAfLocked = false
+    // 지금 연 카메라 방향 (폰 화면 터치 위치를 출력 영상 좌표로 바꿀 때)
+    private var sensorOrientation = 90
+    private var frontFacing = false
 
     /** 인코더가 마지막으로 프레임을 내보낸 시각. 멈춤 감시에 쓴다. */
     @Volatile
@@ -185,6 +195,12 @@ class StreamSession(
                 logsRequested = true
             }
             "setZoom" -> changeZoom(msg.optDouble("zoom").toFloat())
+            "setFocus" -> changeFocus(
+                PointF(msg.optDouble("x", 0.5).toFloat(), msg.optDouble("y", 0.5).toFloat()),
+                msg.optBoolean("lock", false),
+            )
+            "setAeAfLock" -> changeLock(if (msg.optBoolean("toggle")) !aeAfLocked else msg.optBoolean("lock"))
+            "resetFocus" -> changeFocus(null, false)
             "setLens" -> {
                 val cfg = StreamConfig.fromJson(msg)
                 changeLens(cfg.cameraId, cfg.physicalCameraId, cfg.zoom)
@@ -296,6 +312,59 @@ class StreamSession(
         }
     }
 
+    // ---------------------------------------------------------------- 초점·노출
+
+    /**
+     * 폰 미리보기에서 누른 위치(미리보기 기준 0~1)로 초점·노출을 맞춘다.
+     * @param displayRotation 화면 회전 (0/90/180/270). 미리보기는 화면에 맞게 돌려 보여 주므로 되돌려 계산한다.
+     */
+    fun focusAtView(u: Float, v: Float, displayRotation: Int, lock: Boolean) {
+        handler.post { if (lens.value.ready) changeFocus(viewToFrame(u, v, displayRotation), lock) }
+    }
+
+    fun toggleAeAfLock() {
+        handler.post { if (lens.value.ready) changeLock(!aeAfLocked) }
+    }
+
+    fun resetFocus() {
+        handler.post { if (lens.value.ready) changeFocus(null, false) }
+    }
+
+    private fun viewToFrame(u: Float, v: Float, displayRotation: Int): PointF {
+        // 미리보기는 센서 영상을 r도(시계 방향) 돌려 보여 준다. 전면 카메라는 좌우도 뒤집혀 있다.
+        val uu = if (frontFacing) 1f - u else u
+        val r = if (frontFacing) (sensorOrientation + displayRotation) % 360
+        else (sensorOrientation - displayRotation + 360) % 360
+        return when (r) {
+            90 -> PointF(v, 1f - uu)
+            180 -> PointF(1f - uu, 1f - v)
+            270 -> PointF(1f - v, uu)
+            else -> PointF(uu, v)
+        }
+    }
+
+    private fun changeFocus(point: PointF?, lock: Boolean) {
+        if (current == null) return
+        focusPoint = point
+        aeAfLocked = lock
+        camera?.setFocus(point, lock)
+    }
+
+    private fun changeLock(lock: Boolean) {
+        if (current == null) return
+        aeAfLocked = lock
+        camera?.setLock(lock)
+    }
+
+    private fun handleFocusChanged(point: PointF?, locked: Boolean) {
+        focusPoint = point
+        aeAfLocked = locked
+        lens.value = lens.value.copy(focusPoint = point, aeAfLocked = locked)
+        val msg = JSONObject().put("type", "focus").put("locked", locked)
+        point?.let { msg.put("x", it.x.toDouble()).put("y", it.y.toDouble()) } // 없으면 화면 전체 자동
+        send(msg)
+    }
+
     private fun changeZoom(value: Float) {
         if (!value.isFinite() || value <= 0) return
         if (current?.physicalCameraId != null) {
@@ -327,6 +396,8 @@ class StreamSession(
             enc.start()
             videoSender.requireKeyframe()
             userBitrateKbps = config.bitrateKbps
+            focusPoint = null
+            aeAfLocked = false
             thermalFactor = 1.0
             coolSinceMs = 0L
             lastPacketMs = SystemClock.elapsedRealtime()
@@ -348,7 +419,7 @@ class StreamSession(
         var config = requested
         current = config
         pending = null
-        lens.value = LensState(id = config.cameraId, message = "카메라 전환 중…")
+        lens.value = LensState(id = config.cameraId, message = "카메라 전환 중…", focusPoint = focusPoint, aeAfLocked = aeAfLocked)
         events.onStateChanged("connected")
         try {
             val manager = context.getSystemService(CameraManager::class.java)
@@ -366,7 +437,9 @@ class StreamSession(
             val view = preview.takeUnless { noPreview }
             lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
                 max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f,
-                previewOff = noPreview)
+                previewOff = noPreview, focusPoint = focusPoint, aeAfLocked = aeAfLocked)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            frontFacing = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
             val reuse = !reopen && old != null && old.canSwitchWithin(target)
             val cam = if (reuse) {
                 old!!.switchLens(config, target, view)
@@ -378,6 +451,7 @@ class StreamSession(
                 CameraController(context, camEvents, cameraHandler, view).also {
                     camEvents.owner = it
                     camera = it
+                    it.restoreFocus(focusPoint, aeAfLocked)
                     it.open(config, target, enc.inputSurface, stab)
                 }
             }
@@ -447,6 +521,8 @@ class StreamSession(
         override fun onCameraNotice(message: String) = onSession { this@StreamSession.onCameraNotice(message) }
         override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
         override fun onPreviewStall() = onSession { this@StreamSession.handlePreviewStall() }
+        override fun onFocusChanged(point: PointF?, locked: Boolean) =
+            onSession { this@StreamSession.handleFocusChanged(point, locked) }
         override fun onFrameMeta(meta: JSONObject) {
             if (camera === owner) this@StreamSession.onFrameMeta(meta)
         }

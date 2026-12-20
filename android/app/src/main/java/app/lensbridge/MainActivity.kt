@@ -10,14 +10,21 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.util.Size
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -56,11 +63,16 @@ class MainActivity : Activity() {
     private lateinit var lensInfo: TextView
     private lateinit var zoomBar: SeekBar
     private var blackout: View? = null
+    private lateinit var aeAfButton: TextView
+    private lateinit var focusRing: TextView
+    private val hideRing = Runnable { if (!focusLocked) focusRing.visibility = View.GONE }
+    private var focusLocked = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
+        applySystemBars()
 
         scope.launch {
             StreamService.state.collect { state ->
@@ -92,6 +104,48 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applySystemBars() // 대화상자를 닫거나 앱으로 돌아오면 다시 숨긴다
+    }
+
+    private val prefs by lazy { getSharedPreferences("lensbridge", MODE_PRIVATE) }
+
+    /** 상태 바: 기본은 숨김 (설정에서 켤 수 있다). 숨겨도 위에서 쓸어내리면 잠깐 보인다. */
+    @Suppress("DEPRECATION")
+    private fun applySystemBars() {
+        val show = prefs.getBoolean(PREF_STATUS_BAR, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { c ->
+                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (show) c.show(WindowInsets.Type.statusBars()) else c.hide(WindowInsets.Type.statusBars())
+            }
+        } else if (show) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+    }
+
+    private fun showSettings() {
+        val labels = arrayOf("상태 바 표시")
+        val checked = booleanArrayOf(prefs.getBoolean(PREF_STATUS_BAR, false))
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("설정")
+            .setMultiChoiceItems(labels, checked) { _, which, on ->
+                when (which) {
+                    0 -> {
+                        prefs.edit().putBoolean(PREF_STATUS_BAR, on).apply()
+                        applySystemBars()
+                    }
+                }
+            }
+            .setPositiveButton("닫기", null)
+            .create()
+        dialog.window?.setGravity(Gravity.BOTTOM)
+        dialog.show()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == ACTION_START && hasPermissions()) startStreamService()
@@ -113,16 +167,46 @@ class MainActivity : Activity() {
         minWidth = dp(48)
         setPadding(dp(6), 0, dp(6), 0)
         setTextColor(Color.WHITE)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
-            setColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf()),
-                intArrayOf(0xCC514931.toInt(), 0xAF13171C.toInt())))
+        setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat() / 2, 0xB3000000.toInt()) // 밝은 장면에서도 글자가 보이게
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), glass(pressed = true))
+            addState(intArrayOf(), glass(pressed = false))
         }
+        elevation = dp(3).toFloat()
+        outlineProvider = ViewOutlineProvider.BACKGROUND
         if (action != null) setOnClickListener { action() }
+    }
+
+    /**
+     * 리퀴드 글래스에 착안한 버튼 배경: 젖빛 틴트 + 위쪽 반사광 + 밝은 테두리.
+     * 미리보기(SurfaceView)는 별도 하드웨어 레이어라 실제 배경 블러를 걸 수 없어서, 틴트를 충분히 진하게 해
+     * 블러를 건 것처럼 뒤 영상이 묻히고 글자가 잘 보이게 한다.
+     */
+    private fun glass(pressed: Boolean): LayerDrawable {
+        val r = dp(22).toFloat()
+        return LayerDrawable(
+            arrayOf(
+                GradientDrawable().apply { // 젖빛 틴트 (블러 대신 뒤 영상을 가린다)
+                    cornerRadius = r
+                    setColor(if (pressed) 0xC24A4F58.toInt() else 0xA6252A31.toInt())
+                },
+                GradientDrawable( // 위쪽 반사광
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x47FFFFFF, 0x0FFFFFFF, 0x00FFFFFF, 0x0AFFFFFF),
+                ).apply { cornerRadius = r },
+                GradientDrawable().apply { // 유리 가장자리
+                    cornerRadius = r
+                    setColor(Color.TRANSPARENT)
+                    setStroke(maxOf(1, dp(1)), if (pressed) 0x80FFFFFF.toInt() else 0x52FFFFFF)
+                },
+            ),
+        ).apply { setLayerInset(1, dp(1), dp(1), dp(1), dp(1)) }
     }
 
     private fun row(vararg items: View) = LinearLayout(this).apply {
         gravity = Gravity.CENTER
+        clipChildren = false
+        clipToPadding = false
         for (item in items) addView(item, LinearLayout.LayoutParams(0, -2, 1f).apply {
             marginStart = dp(2)
             marginEnd = dp(2)
@@ -132,8 +216,11 @@ class MainActivity : Activity() {
     private fun strip(top: Boolean) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val edge = if (top) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP
-        background = GradientDrawable(edge, intArrayOf(0xDD000000.toInt(), 0x22000000))
-        setPadding(dp(8), dp(6), dp(8), dp(6))
+        // 버튼마다 유리 틴트가 있으니 가장자리 그늘은 옅게
+        background = GradientDrawable(edge, intArrayOf(0x99000000.toInt(), 0x00000000))
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        clipToPadding = false // 버튼 그림자가 잘리지 않게
+        clipChildren = false
     }
 
     private fun buildUi() {
@@ -145,6 +232,9 @@ class MainActivity : Activity() {
             else requestPermissions(requiredPermissions(), REQ_PERMS)
         }
         val dimButton = chip("화면 가리기") { showBlackout() }
+        val settingsButton = chip("설정") { showSettings() }
+        aeAfButton = chip("AE/AF") { StreamService.active.value?.toggleAeAfLock() }
+        aeAfButton.contentDescription = "초점과 노출 고정"
         resolution = chip("해상도") { showModes(false) }
         rate = chip("FPS") { showModes(true) }
         quality = chip("화질") { showQuality() }
@@ -177,6 +267,35 @@ class MainActivity : Activity() {
             addView(previewView, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
             addView(previewOffCover, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            focusRing = TextView(context).apply {
+                gravity = Gravity.CENTER
+                textSize = 11f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(accent)
+                setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(6).toFloat()
+                    setStroke(dp(2), accent)
+                }
+                visibility = View.GONE
+            }
+            addView(focusRing, FrameLayout.LayoutParams(dp(76), dp(76)))
+            // 탭: 그 지점에 초점·노출, 길게: 맞추고 고정, 두 번 탭: 자동으로
+            val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent) = true
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean = focusAt(e, lock = false)
+                override fun onLongPress(e: MotionEvent) {
+                    focusAt(e, lock = true)
+                }
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    val session = StreamService.active.value ?: return false
+                    session.resetFocus()
+                    focusRing.visibility = View.GONE
+                    Toast.makeText(this@MainActivity, "초점·노출 자동", Toast.LENGTH_SHORT).show()
+                    return true
+                }
+            })
+            setOnTouchListener { _, e -> gestures.onTouchEvent(e) }
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 val ratio = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
                     16f / 9 else 9f / 16
@@ -209,7 +328,7 @@ class MainActivity : Activity() {
             contentDescription = "카메라 줌"
             thumbTintList = ColorStateList.valueOf(accent)
             progressTintList = ColorStateList.valueOf(accent)
-            max = 1000
+            max = 10
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
@@ -217,12 +336,13 @@ class MainActivity : Activity() {
                     if (!fromUser) return
                     val session = StreamService.active.value ?: return
                     val state = session.lens.value
-                    session.zoom(state.min + (state.max - state.min) * progress / bar.max)
+                    // 0.1 단위: 칸 하나가 0.1배
+                    session.zoom(((state.min + progress * ZOOM_STEP) * 10).roundToInt() / 10f)
                 }
             })
         }
         val settingsRow = row(resolution, rate, quality)
-        val actions = row(statusView, dimButton, toggleButton)
+        val actions = row(statusView, aeAfButton, dimButton, settingsButton, toggleButton)
         val top = strip(true).apply { addView(settingsRow) }
         val bottom = strip(false).apply {
             addView(lensInfo)
@@ -265,7 +385,7 @@ class MainActivity : Activity() {
     private fun renderLens(state: StreamSession.LensState) {
         val cfg = state.settings
         previewOffCover.visibility = if (state.previewOff) View.VISIBLE else View.GONE
-        for (button in listOf(resolution, rate, quality, lensButton)) {
+        for (button in listOf(resolution, rate, quality, lensButton, aeAfButton)) {
             button.isEnabled = state.ready
             button.alpha = if (state.ready) 1f else 0.6f
         }
@@ -277,11 +397,23 @@ class MainActivity : Activity() {
         rate.contentDescription = "목표 프레임 ${rate.text}"
         quality.setTextColor(if (state.throttled) Color.rgb(255, 152, 85) else accent)
         lensButton.text = if (state.ready) "렌즈 ${state.active.ifBlank { state.id }} ▾" else "렌즈"
+        aeAfButton.text = if (state.aeAfLocked) "AE/AF 고정" else "AE/AF"
+        aeAfButton.setTextColor(if (state.aeAfLocked) accent else Color.WHITE)
+        // 고정이 풀리면(버튼·OBS·두 번 탭) 표시를 숨기고, 다른 곳에서 고정하면 표시 글자만 맞춘다
+        if (focusLocked != state.aeAfLocked) {
+            focusLocked = state.aeAfLocked
+            focusRing.text = if (focusLocked) "AE/AF\n고정" else ""
+            focusRing.removeCallbacks(hideRing)
+            if (!focusLocked) focusRing.postDelayed(hideRing, 1500)
+        }
         val canZoom = state.ready && state.physical == null && state.max > state.min
         zoomBar.isEnabled = canZoom
         zoomBar.visibility = if (canZoom) View.VISIBLE else View.GONE
-        if (!zoomBar.isPressed && state.max > state.min)
-            zoomBar.progress = ((state.zoom - state.min) / (state.max - state.min) * zoomBar.max).roundToInt()
+        if (state.max > state.min) {
+            val steps = ((state.max - state.min) / ZOOM_STEP).roundToInt().coerceAtLeast(1)
+            if (zoomBar.max != steps) zoomBar.max = steps
+            if (!zoomBar.isPressed) zoomBar.progress = ((state.zoom - state.min) / ZOOM_STEP).roundToInt().coerceIn(0, steps)
+        }
         for ((value, button) in stops) {
             val z = if (value < 1f) state.min else value
             button.visibility = if (canZoom && z in state.min..state.max && (value >= 1f || z < 1f))
@@ -291,10 +423,32 @@ class MainActivity : Activity() {
         }
         val mode = if (state.physical == null) "자동" else "렌즈 고정"
         val label = if (state.ready && cfg != null)
-            "${if (cfg.isHevc) "HEVC" else "H.264"}   ·   $mode   ·   %.2f×".format(state.zoom)
+            "${if (cfg.isHevc) "HEVC" else "H.264"}   ·   $mode   ·   %.1f×".format(state.zoom)
         else if (state.message.isNotBlank()) "" else if (cfg != null) "영상 설정 적용 중…" else "OBS에서 LensBridge 소스를 연결하세요"
         lensInfo.text = listOf(label, if (state.throttled) "발열로 화질 제한 중" else "", state.message)
             .filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    /** 미리보기에서 누른 곳으로 초점·노출을 맞춘다 (lock이면 맞춘 뒤 고정). */
+    private fun focusAt(e: MotionEvent, lock: Boolean): Boolean {
+        val session = StreamService.active.value ?: return false
+        if (!session.lens.value.ready || previewOffCover.visibility == View.VISIBLE) return false
+        val pv = previewView
+        val u = (e.x - pv.left) / pv.width
+        val v = (e.y - pv.top) / pv.height
+        if (pv.width <= 0 || u !in 0f..1f || v !in 0f..1f) return false
+        @Suppress("DEPRECATION")
+        val rotation = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.rotation
+        else windowManager.defaultDisplay.rotation) ?: Surface.ROTATION_0
+        session.focusAtView(u, v, rotation * 90, lock)
+        // 누른 곳에 표시. 고정이면 그대로 두고(고정 상태는 세션에서 받아 focusLocked에 반영), 아니면 잠시 뒤 숨긴다.
+        focusRing.text = if (lock) "AE/AF\n고정" else ""
+        focusRing.translationX = e.x - dp(76) / 2f
+        focusRing.translationY = e.y - dp(76) / 2f
+        focusRing.visibility = View.VISIBLE
+        focusRing.removeCallbacks(hideRing)
+        if (!lock) focusRing.postDelayed(hideRing, 1500)
+        return true
     }
 
     private fun sizeName(h: Int) = if (h == 2160) "4K" else "${h}p"
@@ -447,5 +601,7 @@ class MainActivity : Activity() {
     companion object {
         const val ACTION_START = "app.lensbridge.START"
         private const val REQ_PERMS = 1
+        private const val ZOOM_STEP = 0.1f // 줌 슬라이더 한 칸
+        private const val PREF_STATUS_BAR = "showStatusBar"
     }
 }

@@ -195,6 +195,19 @@ public:
 		interrupt();
 	}
 
+	/** 초점·노출: 송출 중일 때만 폰에 보낸다 (버튼은 UI 스레드에서 불린다). */
+	void toggle_ae_af_lock()
+	{
+		if (streaming_)
+			send_control("{\"type\":\"setAeAfLock\",\"toggle\":true}");
+	}
+
+	void reset_focus()
+	{
+		if (streaming_)
+			send_control("{\"type\":\"resetFocus\"}");
+	}
+
 	void reconnect()
 	{
 		set_end_reason("다시 연결 버튼");
@@ -256,6 +269,7 @@ private:
 	std::string caps_json_;
 	std::atomic<bool> streaming_{false};
 	std::atomic<bool> live_lens_{false};
+	std::atomic<bool> ae_af_locked_{false};
 	std::atomic<uint64_t> generation_{0};
 	std::atomic<bool> stopping_{false};
 	std::thread worker_;
@@ -686,13 +700,20 @@ void LensBridgeSource::handle_control(const std::string &line)
 			std::lock_guard<std::mutex> lock(mutex_);
 			lens = lens_;
 		}
-		char buf[256];
-		snprintf(buf, sizeof(buf), "%s · %s %lld · %s %lld%% · %lld kbps%s%s%s", T("Status.Streaming"),
+		char buf[320];
+		snprintf(buf, sizeof(buf), "%s · %s %lld · %s %lld%% · %lld kbps%s%s%s%s", T("Status.Streaming"),
 			 T("Status.Thermal"), obs_data_get_int(msg.d, "thermal"), T("Status.Battery"),
 			 obs_data_get_int(msg.d, "battery"), obs_data_get_int(msg.d, "bitrateKbps"),
 			 obs_data_get_bool(msg.d, "throttled") ? " (발열로 낮춤)" : "", lens.empty() ? "" : " · ",
-			 lens.c_str());
+			 lens.c_str(), ae_af_locked_ ? " · AE/AF 고정" : "");
 		set_status(buf);
+	} else if (type == "focus") {
+		ae_af_locked_ = obs_data_get_bool(msg.d, "locked");
+		if (obs_data_has_user_value(msg.d, "x"))
+			LB_LOG(LOG_INFO, "초점·노출 지점 (%.2f, %.2f)%s", obs_data_get_double(msg.d, "x"),
+			       obs_data_get_double(msg.d, "y"), ae_af_locked_ ? ", AE/AF 고정" : "");
+		else
+			LB_LOG(LOG_INFO, "초점·노출 자동%s", ae_af_locked_ ? ", AE/AF 고정" : "");
 	} else if (type == "pong") {
 		last_pong_ms_ = now_ms();
 		const long long rtt_us = (long long)(os_gettime_ns() / 1000) - obs_data_get_int(msg.d, "t");
@@ -793,6 +814,18 @@ static bool reconnect_clicked(obs_properties_t *, obs_property_t *, void *data)
 	return false;
 }
 
+static bool ae_af_lock_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	static_cast<LensBridgeSource *>(data)->toggle_ae_af_lock();
+	return false;
+}
+
+static bool focus_reset_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	static_cast<LensBridgeSource *>(data)->reset_focus();
+	return false;
+}
+
 obs_properties_t *LensBridgeSource::properties()
 {
 	Settings s;
@@ -890,7 +923,7 @@ obs_properties_t *LensBridgeSource::properties()
 		obs_property_list_add_string(cam, selected.c_str(), selected.c_str());
 	obs_property_set_long_description(cam, T("Camera.Description"));
 
-	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.05);
+	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.1);
 	obs_property_float_set_suffix(zoom, "x");
 	obs_property_set_long_description(zoom, zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
 
@@ -928,6 +961,9 @@ obs_properties_t *LensBridgeSource::properties()
 
 	obs_properties_add_path(props, "adb_path", T("AdbPath"), OBS_PATH_FILE, "adb (adb adb.exe)", nullptr);
 	obs_properties_add_int(props, "port", T("Port"), 1024, 65535, 1);
+	obs_property_t *lock_btn = obs_properties_add_button2(props, "ae_af_lock", T("AeAfLock"), ae_af_lock_clicked, this);
+	obs_property_set_long_description(lock_btn, T("AeAfLock.Description"));
+	obs_properties_add_button2(props, "focus_reset", T("FocusReset"), focus_reset_clicked, this);
 	obs_properties_add_button2(props, "reconnect", T("Reconnect"), reconnect_clicked, this);
 	return props;
 }

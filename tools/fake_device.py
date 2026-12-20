@@ -57,6 +57,8 @@ class Device:
         self.epoch = int(time.time() * 1000)
         self.logs: list[tuple[int, str]] = []
         self.logs_live = False
+        self.focus: dict = {}
+        self.locked = False
 
     def log(self, text: str) -> None:
         """폰 앱의 DiagLog 흉내: 줄 번호를 붙여 두고, getLogs 뒤로는 바로 보낸다."""
@@ -128,6 +130,15 @@ class Device:
                         self.send_control({"type": "notice", "message": "렌즈가 고정되어 있어 줌을 바꿀 수 없습니다"})
                     else:
                         self.send_lens(float(msg.get("zoom", 1.0)))
+                elif t in ("setFocus", "setAeAfLock", "resetFocus"):
+                    if t == "setFocus":
+                        self.focus = {"x": msg.get("x", 0.5), "y": msg.get("y", 0.5)}
+                        self.locked = bool(msg.get("lock"))
+                    elif t == "setAeAfLock":
+                        self.locked = not self.locked if msg.get("toggle") else bool(msg.get("lock"))
+                    else:
+                        self.focus, self.locked = {}, False
+                    self.send_control({"type": "focus", "locked": self.locked, **self.focus})
                 elif t == "stop":
                     self.streaming.clear()
                     self.send_control({"type": "stopped"})
