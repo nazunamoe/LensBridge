@@ -1,16 +1,22 @@
 package app.lensbridge
 
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.LocalSocket
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import org.json.JSONObject
+import android.view.Surface
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
 
 /**
  * PC 한 대와의 세션. control 메시지를 처리하고, 인코더 출력을 video 채널로,
@@ -21,12 +27,25 @@ class StreamSession(
     private val events: Events,
 ) : CameraController.Listener, VideoEncoder.PacketSink {
 
+    data class LensState(
+        val id: String = "", val physical: String? = null, val active: String = "",
+        val zoom: Float = 1f, val min: Float = 1f, val max: Float = 1f,
+        val message: String = "", val ready: Boolean = false,
+    )
+    val lens = MutableStateFlow(LensState())
+    private val thread = HandlerThread("lb-session").apply { start() }
+    private val handler = Handler(thread.looper)
+    private var preview: Surface? = null
+    private var lastGood: StreamConfig? = null
+    private var pending: JSONObject? = null
+    private var recovering = false
+    private var closed = false
+
     fun interface Events {
         fun onStateChanged(state: String)
     }
 
-    /** control·세션 상태 보호. 소켓 쓰기는 채널별 락을 따로 써서, 느린 video가 카메라 스레드를 막지 않게 한다. */
-    private val lock = Any()
+    // 카메라 상태는 세션 핸들러에서만 변경하고 인코더 출력은 별도 락으로 보호한다.
     private val videoLock = Any()
     private val metaLock = Any()
     private var control: ControlConnection? = null
@@ -43,36 +62,63 @@ class StreamSession(
 
     // ---------------------------------------------------------------- 채널 연결
 
-    fun attachControl(socket: LocalSocket) {
-        val old: ControlConnection?
-        synchronized(lock) {
-            old = control
-            control = null
+    // 이전 연결의 늦은 종료 콜백이 새 세션을 정리하지 않도록 연결을 구분한다.
+    private fun enqueue(socket: LocalSocket, needsControl: Boolean, attach: (LocalSocket) -> Unit) {
+        val accepted = handler.post {
+            try {
+                if (closed || (needsControl && control == null)) socket.close() else attach(socket)
+            } catch (e: IOException) {
+                Log.w(TAG, "채널 연결 실패", e)
+                runCatching { socket.close() }
+            }
         }
+        if (!accepted) runCatching { socket.close() }
+    }
+
+    fun attachControl(socket: LocalSocket) {
+        enqueue(socket, false, ::connect)
+    }
+
+    private fun connect(socket: LocalSocket) {
+        val old = control
+        control = null
         old?.close()
         stopStream()
 
-        val conn = ControlConnection(socket, ::handle) { closed ->
-            val wasCurrent = synchronized(lock) {
-                if (control === closed) { control = null; true } else false
+        closeVideo()
+        closeMeta()
+        lateinit var conn: ControlConnection
+        conn = ControlConnection(socket, { msg ->
+            handler.post {
+                if (!closed && control === conn) {
+                    runCatching { handle(msg) }.onFailure { onCameraError(it.message ?: "제어 오류") }
+                }
             }
-            if (wasCurrent) {
-                stopStream()
-                closeVideo()
-                closeMeta()
-                events.onStateChanged("waiting")
+        }) { ended ->
+            handler.post {
+                if (control === ended) {
+                    control = null
+                    stopStream()
+                    closeVideo()
+                    closeMeta()
+                    events.onStateChanged("waiting")
+                }
             }
         }
-        synchronized(lock) { control = conn }
+        control = conn
         conn.start()
         events.onStateChanged("connected")
     }
 
     fun attachVideo(socket: LocalSocket) {
+        enqueue(socket, true, ::connectVideo)
+    }
+
+    private fun connectVideo(socket: LocalSocket) {
         closeVideo()
         val out = DataOutputStream(BufferedOutputStream(socket.outputStream, 1 shl 16))
-        val config = encoder?.configData
         synchronized(videoLock) {
+            val config = encoder?.configData
             videoSocket = socket
             videoOut = out
             videoNeedsKeyframe = true
@@ -82,6 +128,10 @@ class StreamSession(
     }
 
     fun attachMeta(socket: LocalSocket) {
+        enqueue(socket, true, ::connectMeta)
+    }
+
+    private fun connectMeta(socket: LocalSocket) {
         closeMeta()
         synchronized(metaLock) {
             metaSocket = socket
@@ -100,12 +150,10 @@ class StreamSession(
                 send(JSONObject().put("type", "stopped"))
             }
             "requestKeyframe" -> encoder?.requestKeyframe()
-            "setZoom" -> {
-                val zoom = msg.optDouble("zoom", Double.NaN)
-                if (!zoom.isNaN()) {
-                    camera?.setZoom(zoom.toFloat())
-                    current = current?.copy(zoom = zoom.toFloat())
-                }
+            "setZoom" -> changeZoom(msg.optDouble("zoom").toFloat())
+            "setLens" -> {
+                val cfg = StreamConfig.fromJson(msg)
+                changeLens(cfg.cameraId, cfg.physicalCameraId, cfg.zoom)
             }
             "setBitrate" -> {
                 val kbps = msg.optInt("bitrateKbps", 0)
@@ -125,67 +173,125 @@ class StreamSession(
     }
 
     private fun send(message: JSONObject) {
-        synchronized(lock) { control }?.send(message)
+        control?.send(message)
     }
 
     // ---------------------------------------------------------------- 스트림 시작/정지
 
+    fun setPreview(surface: Surface?) {
+        handler.post {
+            if (closed || preview === surface) return@post
+            preview = surface
+            current?.let { openCamera(it) }
+        }
+    }
+
+    fun selectLens(id: String, physical: String?) {
+        handler.post { changeLens(id, physical, 1f) }
+    }
+
+    fun zoom(value: Float) {
+        handler.post { changeZoom(value) }
+    }
+
+    private fun changeZoom(value: Float) {
+        if (!value.isFinite() || value <= 0) return
+        if (current?.physicalCameraId != null) {
+            onCameraNotice("자동 렌즈에서 줌을 조절할 수 있습니다")
+            return
+        }
+        current = current?.copy(zoom = value)
+        camera?.setZoom(value)
+    }
+
+    private fun changeLens(id: String, physical: String?, zoom: Float) {
+        val cfg = current ?: return
+        if (cfg.cameraId == id && cfg.physicalCameraId == physical) {
+            if (physical == null) changeZoom(zoom)
+            return
+        }
+        recovering = false
+        openCamera(cfg.copy(cameraId = id, physicalCameraId = physical, zoom = zoom))
+    }
+
     private fun startStream(config: StreamConfig) {
         stopStream()
+        try {
+            val enc = VideoEncoder(config, this)
+            encoder = enc
+            enc.start()
+            synchronized(videoLock) { videoNeedsKeyframe = true }
+            thermalThrottled = false
+            openCamera(config)
+        } catch (e: Exception) {
+            fail("시작 실패: ${e.message}")
+        }
+    }
+
+    private fun openCamera(config: StreamConfig) {
+        val enc = encoder ?: return
+        camera?.release()
+        camera = null
+        current = config
+        pending = null
+        lens.value = LensState(id = config.cameraId, message = "카메라 전환 중…")
+        events.onStateChanged("connected")
         try {
             val manager = context.getSystemService(CameraManager::class.java)
             val target = CameraController.resolveTarget(manager, config.cameraId, config.physicalCameraId)
             val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
-
-            val enc = VideoEncoder(config, this)
-            val surface = enc.start()
-            val cam = CameraController(context, this)
-            synchronized(lock) {
-                encoder = enc
-                camera = cam
-                current = config
-                thermalThrottled = false
-            }
-            synchronized(videoLock) { videoNeedsKeyframe = true }
-            cam.open(config, target, surface, stab)
-
-            val applied = config.copy(stabilization = stab.effective).toJson()
-                .put("ois", stab.oisOn)
-                .put("encoder", enc.encoderName)
-                .put("openedCameraId", target.openId)
-                .put("physicalCameraId", target.physicalId ?: JSONObject.NULL)
-            send(JSONObject().put("type", "started").put("applied", applied))
-            events.onStateChanged("streaming")
-            Log.i(TAG, "스트림 시작 $applied")
+            val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+            lens.value = LensState(id = target.openId, min = range?.lower ?: 1f,
+                max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+            val cam = CameraController(context, this, handler, preview)
+            camera = cam
+            pending = config.copy(stabilization = stab.effective).toJson()
+                .put("ois", stab.oisOn).put("encoder", enc.encoderName).put("openedCameraId", target.openId)
+            cam.open(config, target, enc.inputSurface, stab)
+            handler.postDelayed({
+                if (camera === cam && pending != null) onCameraError("첫 프레임 대기 시간 초과")
+            }, 3500)
         } catch (e: Exception) {
-            Log.e(TAG, "스트림 시작 실패", e)
-            stopStream()
-            send(JSONObject().put("type", "error").put("message", "시작 실패: ${e.message}"))
+            onCameraError("카메라 시작 실패: ${e.message}")
         }
     }
 
-    fun stopStream() {
-        val cam: CameraController?
-        val enc: VideoEncoder?
-        synchronized(lock) {
-            cam = camera
-            enc = encoder
-            camera = null
-            encoder = null
-            current = null
-        }
+    private fun fail(reason: String) {
+        stopStream()
+        lens.value = LensState(message = reason)
+        send(JSONObject().put("type", "error").put("message", reason))
+        closeVideo()
+    }
+
+    private fun stopStream() {
+        lastGood = null
+        pending = null
+        recovering = false
+        lens.value = LensState()
+        val cam = camera
+        val enc = encoder
+        camera = null
+        encoder = null
+        current = null
         // 카메라를 먼저 닫아야 인코더 Surface가 사라질 때 오류가 안 난다
         cam?.release()
         enc?.stop()
-        if (cam != null || enc != null) events.onStateChanged(if (control != null) "connected" else "waiting")
+        if (!closed && (cam != null || enc != null)) events.onStateChanged(if (control != null) "connected" else "waiting")
     }
 
     fun shutdown() {
-        stopStream()
-        synchronized(lock) { control }?.close()
-        closeVideo()
-        closeMeta()
+        handler.post {
+            closed = true
+            val old = control
+            control = null
+            old?.close()
+            stopStream()
+            closeVideo()
+            closeMeta()
+            preview = null
+            thread.quitSafely()
+        }
     }
 
     // ---------------------------------------------------------------- 인코더·카메라 콜백
@@ -237,23 +343,50 @@ class StreamSession(
     }
 
     override fun onLensChanged(info: JSONObject) {
-        send(info)
+        val active = if (info.isNull("activePhysicalId")) "" else info.optString("activePhysicalId")
+        val fixed = active.takeIf { info.optBoolean("fixed") }
+        val state = lens.value.copy(active = active, physical = fixed, ready = true,
+            zoom = info.optDouble("zoom", 1.0).toFloat())
+        lens.value = state
+        current = current?.copy(cameraId = state.id, physicalCameraId = fixed, zoom = state.zoom)
+        lastGood = current
+        recovering = false
+        pending?.let { applied ->
+            applied.put("physicalCameraId", fixed ?: JSONObject.NULL).put("zoom", state.zoom.toDouble())
+            send(JSONObject().put("type", "started").put("applied", applied))
+            pending = null
+            encoder?.requestKeyframe()
+            events.onStateChanged("streaming")
+        }
+        send(info.put("cameraId", state.id))
     }
 
     override fun onCameraNotice(message: String) {
+        lens.value = lens.value.copy(message = message)
         Log.i(TAG, message)
         send(JSONObject().put("type", "notice").put("message", message))
     }
 
     override fun onCameraError(message: String) {
         Log.e(TAG, message)
-        send(JSONObject().put("type", "error").put("message", message))
+        val previous = lastGood
+        if (!recovering && previous != null) {
+            recovering = true
+            openCamera(previous.copy(bitrateKbps = current?.bitrateKbps ?: previous.bitrateKbps))
+            onCameraNotice("$message · 이전 렌즈 복구 시도")
+        } else {
+            fail(message)
+        }
     }
 
     // ---------------------------------------------------------------- 상태·발열
 
     /** StreamService가 주기적으로 부른다. 발열이 MODERATE 이상이면 비트레이트를 30% 낮춘다. */
     fun reportStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
+        handler.post { if (!closed) updateStatus(thermalStatus, batteryPercent, charging) }
+    }
+
+    private fun updateStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
         val cfg = current
         if (cfg != null && !thermalThrottled && thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
             thermalThrottled = true

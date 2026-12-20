@@ -112,3 +112,17 @@ Phase 3에서 `{"type":"gyro","samples":[[tUs,x,y,z],...]}`, `{"type":"oisSample
 PC는 `ping` 에 자기 시간 `t` 를 넣어 보내고, 폰은 같은 `t` 와 자신의 PTS 시계
 (`SystemClock.elapsedRealtimeNanos()/1000`, 카메라 타임스탬프 소스가 REALTIME일 때 PTS와 같은 기준)를
 `deviceUs` 로 돌려준다. PC는 왕복 시간의 절반을 빼서 `PTS → PC 시계` 오프셋을 추정한다.
+
+## 송출 중 렌즈 전환
+
+`capabilities.liveLens == true`인 경우 제어 채널에서 아래 요청을 보낸다.
+기존 영상 소켓과 인코더는 유지된다. 구버전 앱은 기존 재연결 방식을 사용한다.
+
+```json
+{"type":"setLens","cameraId":"0","physicalCameraId":"2","zoom":1.0}
+{"type":"setLens","cameraId":"0","physicalCameraId":"","zoom":1.0}
+```
+
+빈 물리 ID는 자동 렌즈로 복귀한다. 카메라 전환 중에는 프레임이 잠시 멈출 수 있다.
+첫 캡처 결과에서 실제 렌즈를 확인해 lens 및 started 메시지를 보낸다.
+고정 실패 시 notice와 함께 자동 모드로 돌아가며, 전환 실패 시 마지막 정상 설정으로 한 번 복구를 시도한다.

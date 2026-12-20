@@ -21,25 +21,23 @@ class CapabilityProbe(private val context: Context) {
     fun probe(): JSONObject {
         val manager = context.getSystemService(CameraManager::class.java)
         val cameras = JSONArray()
-        val seen = mutableSetOf<String>()
 
         for (id in manager.cameraIdList) {
             val chars = manager.getCameraCharacteristics(id)
-            cameras.put(describeCamera(id, chars, physicalOf = null))
-            seen += id
+            val parent = describeCamera(id, chars, physicalOf = null)
+            cameras.put(parent)
             // 논리 카메라 뒤에 숨은 물리 카메라(광각·망원)도 개별로 기록한다
             for (pid in chars.physicalCameraIds) {
-                if (pid in seen) continue
-                runCatching { manager.getCameraCharacteristics(pid) }.getOrNull()?.let {
-                    cameras.put(describeCamera(pid, it, physicalOf = id))
-                    seen += pid
-                }
+                val entry = runCatching { describeCamera(pid, manager.getCameraCharacteristics(pid), id) }
+                    .getOrElse { JSONObject().put("id", pid).put("physicalOf", id).put("facing", parent.optString("facing")) }
+                cameras.put(entry)
             }
         }
 
         return JSONObject()
             .put("type", "capabilities")
             .put("protocol", Protocol.VERSION)
+            .put("liveLens", true)
             .put("device", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
                 .put("model", Build.MODEL)

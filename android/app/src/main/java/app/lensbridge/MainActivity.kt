@@ -2,23 +2,32 @@ package app.lensbridge
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 최소 UI: 권한 요청, 서비스 시작/중지, 상태 표시, OLED 보호용 검은 화면.
@@ -31,6 +40,11 @@ class MainActivity : Activity() {
     private lateinit var toggleButton: Button
     private lateinit var root: FrameLayout
     private lateinit var panel: View
+    private var preview: Surface? = null
+    private lateinit var previewView: SurfaceView
+    private lateinit var lensButton: Button
+    private lateinit var lensInfo: TextView
+    private lateinit var zoomBar: SeekBar
     private var blackout: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +61,16 @@ class MainActivity : Activity() {
                     else -> "중지됨"
                 }
                 toggleButton.text = if (state == "stopped") "서비스 시작" else "서비스 중지"
+            }
+        }
+
+        scope.launch {
+            StreamService.active.collectLatest { session ->
+                renderLens(StreamSession.LensState())
+                if (session != null) {
+                    session.setPreview(preview)
+                    session.lens.collect { renderLens(it) }
+                }
             }
         }
 
@@ -71,7 +95,7 @@ class MainActivity : Activity() {
         statusView = TextView(this).apply {
             textSize = 18f
             gravity = Gravity.CENTER
-            setPadding(32, 32, 32, 48)
+            setPadding(0, 8, 0, 8)
         }
         toggleButton = Button(this).apply {
             setOnClickListener {
@@ -80,18 +104,120 @@ class MainActivity : Activity() {
             }
         }
         val dimButton = Button(this).apply {
-            text = "화면 끄기 (OLED 보호, 터치하면 복귀)"
+            text = "화면 가리기"
             setOnClickListener { showBlackout() }
+        }
+        previewView = SurfaceView(this).apply {
+            holder.setFixedSize(1280, 720)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) = Unit
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, height: Int) {
+                    preview = h.surface
+                    StreamService.active.value?.setPreview(preview)
+                }
+                override fun surfaceDestroyed(h: SurfaceHolder) {
+                    preview = null
+                    StreamService.active.value?.setPreview(null)
+                }
+            })
+        }
+        val stage = FrameLayout(this).apply {
+            addView(previewView, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val ratio = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                    16f / 9 else 9f / 16
+                val w = minOf(width, (height * ratio).toInt())
+                val h = (w / ratio).toInt()
+                if (w > 0 && (previewView.width != w || previewView.height != h))
+                    previewView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+            }
+        }
+        lensInfo = TextView(this).apply { gravity = Gravity.CENTER; textSize = 16f }
+        lensButton = Button(this).apply {
+            text = "렌즈 선택"
+            setOnClickListener { showLenses() }
+        }
+        zoomBar = SeekBar(this).apply {
+            max = 500
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val session = StreamService.active.value ?: return
+                    val state = session.lens.value
+                    session.zoom(state.min + (state.max - state.min) * progress / bar.max)
+                }
+            })
+        }
+        val buttons = LinearLayout(this).apply {
+            for (button in listOf(lensButton, dimButton, toggleButton))
+                addView(button, LinearLayout.LayoutParams(0, -2, 1f))
         }
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            setPadding(24, 16, 24, 16)
             addView(statusView)
-            addView(toggleButton)
-            addView(dimButton)
+            addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(lensInfo)
+            addView(zoomBar)
+            addView(buttons)
         }
-        root = FrameLayout(this).apply { addView(panel) }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                insets
+            }
+            addView(panel)
+        }
         setContentView(root)
+    }
+
+    private fun renderLens(state: StreamSession.LensState) {
+        lensButton.isEnabled = state.ready
+        zoomBar.isEnabled = state.ready && state.physical == null && state.max > state.min
+        if (!zoomBar.isPressed && state.max > state.min)
+            zoomBar.progress = ((state.zoom - state.min) / (state.max - state.min) * zoomBar.max).roundToInt()
+        val mode = if (state.physical == null) "자동" else "고정 · 줌은 자동에서 가능"
+        val label = if (state.ready)
+            "렌즈 ${state.active.ifBlank { state.id }} · $mode · %.2f×".format(state.zoom)
+        else if (state.message.isBlank()) "OBS 송출 시작 후 미리보기가 표시됩니다" else ""
+        lensInfo.text = listOf(label, state.message).filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    private fun showLenses() {
+        val session = StreamService.active.value ?: return
+        scope.launch {
+            val cameras = withContext(Dispatchers.IO) {
+                runCatching { CapabilityProbe(applicationContext).probe().getJSONArray("cameras") }.getOrNull()
+            }
+            if (cameras == null) {
+                lensInfo.text = "렌즈 목록을 읽지 못했습니다"
+                return@launch
+            }
+            if (isFinishing || isDestroyed || StreamService.active.value !== session) return@launch
+            val labels = Array(cameras.length()) { i ->
+                val c = cameras.getJSONObject(i)
+                val direction = when (c.optString("facing")) {
+                    "back" -> "후면"
+                    "front" -> "전면"
+                    else -> "외부"
+                }
+                val kind = if (c.has("physicalOf")) "고정" else "자동"
+                val focal = if (c.has("focalLength")) " · %.1f mm".format(c.getDouble("focalLength")) else ""
+                "$direction ${c.getString("id")} · $kind$focal"
+            }
+            AlertDialog.Builder(this@MainActivity).setTitle("카메라 / 렌즈")
+                .setItems(labels) { _, i ->
+                    val c = cameras.getJSONObject(i)
+                    val id = c.getString("id")
+                    if (c.has("physicalOf")) session.selectLens(c.getString("physicalOf"), id)
+                    else session.selectLens(id, null)
+                }.show()
+        }
     }
 
     private fun showBlackout() {

@@ -16,13 +16,12 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
-import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
 import android.view.Surface
-import org.json.JSONObject
 import java.util.concurrent.Executor
 import kotlin.math.abs
+import org.json.JSONObject
 
 /** 실제로 열 카메라: 논리 카메라 ID + (선택) 그 안의 물리 렌즈 ID */
 data class CameraTarget(val openId: String, val physicalId: String?)
@@ -36,6 +35,8 @@ data class CameraTarget(val openId: String, val physicalId: String?)
 class CameraController(
     private val context: Context,
     private val listener: Listener,
+    private val handler: Handler,
+    private val initialPreview: Surface?,
 ) {
     interface Listener {
         fun onStabilizationApplied(ois: Boolean, videoMode: String)
@@ -45,8 +46,8 @@ class CameraController(
         fun onCameraError(message: String)
     }
 
-    private val thread = HandlerThread("lb-camera").apply { start() }
-    private val handler = Handler(thread.looper)
+    private var preview = initialPreview
+    private var closed = false
     private val executor = Executor { handler.post(it) }
 
     private var device: CameraDevice? = null
@@ -78,6 +79,7 @@ class CameraController(
 
         manager.openCamera(target.openId, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
+                if (closed) { camera.close(); return }
                 device = camera
                 try {
                     createSession(camera, config, surface, stab, fpsRange, target.physicalId)
@@ -88,12 +90,14 @@ class CameraController(
 
             override fun onDisconnected(camera: CameraDevice) {
                 camera.close()
+                if (closed) return
                 device = null
                 listener.onCameraError("카메라 연결 끊김 (다른 앱이 카메라를 가져갔을 수 있음)")
             }
 
             override fun onError(camera: CameraDevice, error: Int) {
                 camera.close()
+                if (closed) return
                 device = null
                 listener.onCameraError("카메라 오류 코드 $error")
             }
@@ -108,8 +112,37 @@ class CameraController(
         fpsRange: Range<Int>,
         physicalId: String?,
     ) {
+        val view = preview?.takeIf { it.isValid }
+        try {
+            configure(camera, config, surface, stab, fpsRange, physicalId, view)
+        } catch (e: Exception) {
+            retry(camera, config, surface, stab, fpsRange, physicalId, view, e.message)
+        }
+    }
+
+    private fun retry(
+        camera: CameraDevice, config: StreamConfig, surface: Surface, stab: ResolvedStabilization,
+        fpsRange: Range<Int>, physicalId: String?, view: Surface?, reason: String?,
+    ) {
+        if (closed) return
+        when {
+            view != null -> {
+                preview = null
+                listener.onCameraNotice("미리보기 조합 미지원 · 송출 전용으로 재시도합니다")
+                createSession(camera, config, surface, stab, fpsRange, physicalId)
+            }
+            physicalId != null -> retryWithoutPhysical(camera, config, surface, stab, fpsRange, physicalId)
+            else -> listener.onCameraError("세션 구성 실패: " + (reason ?: "해상도/FPS/보정/HDR 조합 확인"))
+        }
+    }
+
+    private fun configure(
+        camera: CameraDevice, config: StreamConfig, surface: Surface, stab: ResolvedStabilization,
+        fpsRange: Range<Int>, physicalId: String?, view: Surface?,
+    ) {
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(surface)
+            if (view != null) addTarget(view)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
@@ -123,50 +156,41 @@ class CameraController(
         // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
         if (physicalId == null) applyZoom(builder, requestedZoom)
 
-        val output = OutputConfiguration(surface)
-        if (physicalId != null) output.setPhysicalCameraId(physicalId)
-        if (config.hdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            output.dynamicRangeProfile = DynamicRangeProfiles.HLG10
+        val outputs = listOfNotNull(surface, view).map { target ->
+            OutputConfiguration(target).apply {
+                if (physicalId != null) setPhysicalCameraId(physicalId)
+                if (config.hdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                    dynamicRangeProfile = DynamicRangeProfiles.HLG10
+            }
         }
 
         val sessionConfig = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
-            listOf(output),
+            outputs,
             executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
+                    if (closed) { s.close(); return }
                     session = s
                     requestBuilder = builder
                     fixedPhysicalId = physicalId
                     try {
+                        if (physicalId == null) applyZoom(builder, requestedZoom)
                         s.setRepeatingRequest(builder.build(), captureCallback, handler)
                     } catch (e: Exception) {
-                        listener.onCameraError("반복 요청 실패: ${e.message}")
+                        session = null
+                        requestBuilder = null
+                        s.close()
+                        retry(camera, config, surface, stab, fpsRange, physicalId, view, e.message)
                     }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (physicalId != null) {
-                        retryWithoutPhysical(camera, config, surface, stab, fpsRange, physicalId)
-                    } else {
-                        listener.onCameraError(
-                            "세션 구성 실패: 이 해상도/fps/안정화/HDR 조합을 기기가 지원하지 않을 수 있음",
-                        )
-                    }
+                    retry(camera, config, surface, stab, fpsRange, physicalId, view, null)
                 }
             },
         )
-        // 안정화·fps는 세션 생성 시점에 정해지는 HAL이 많아 세션 파라미터로도 넘긴다
         sessionConfig.sessionParameters = builder.build()
-
-        // Android 12+는 세션을 만들기 전에 지원 여부를 물어볼 수 있다
-        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val supported = runCatching { camera.isSessionConfigurationSupported(sessionConfig) }.getOrDefault(true)
-            if (!supported) {
-                retryWithoutPhysical(camera, config, surface, stab, fpsRange, physicalId)
-                return
-            }
-        }
         camera.createCaptureSession(sessionConfig)
     }
 
@@ -181,6 +205,7 @@ class CameraController(
         listener.onCameraNotice(
             "이 기기는 렌즈 $physicalId 고정을 허용하지 않아 자동 렌즈(줌 배율)로 대체합니다",
         )
+        preview = initialPreview
         try {
             createSession(camera, config, surface, stab, fpsRange, null)
         } catch (e: Exception) {
@@ -210,6 +235,7 @@ class CameraController(
     /** 스트리밍 중 줌 변경. 세션을 다시 만들지 않고 반복 요청만 바꾼다. */
     fun setZoom(zoom: Float) {
         handler.post {
+            if (closed) return@post
             requestedZoom = zoom
             val builder = requestBuilder ?: return@post
             val s = session ?: return@post
@@ -217,8 +243,8 @@ class CameraController(
                 listener.onCameraNotice("렌즈가 고정되어 있어 줌을 바꿀 수 없습니다 (자동 렌즈로 바꾸면 줌 가능)")
                 return@post
             }
-            applyZoom(builder, zoom)
             try {
+                applyZoom(builder, zoom)
                 s.setRepeatingRequest(builder.build(), captureCallback, handler)
             } catch (e: Exception) {
                 listener.onCameraError("줌 변경 실패: ${e.message}")
@@ -232,6 +258,7 @@ class CameraController(
             request: CaptureRequest,
             result: TotalCaptureResult,
         ) {
+            if (closed || session !== this@CameraController.session) return
             val ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) ?: -1
             val vs = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: -1
             if (ois != lastOis || vs != lastVs) {
@@ -246,7 +273,8 @@ class CameraController(
             val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1f
             } else {
-                1f
+                val crop = result.get(CaptureResult.SCALER_CROP_REGION)
+                if (crop != null && crop.width() > 0) (activeArray?.width() ?: crop.width()).toFloat() / crop.width() else 1f
             }
             // 논리 카메라가 지금 어느 물리 렌즈로 찍고 있는지 (줌에 따라 바뀜)
             val active = fixedPhysicalId ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
@@ -289,6 +317,7 @@ class CameraController(
     }
 
     fun close() {
+        closed = true
         runCatching { session?.stopRepeating() }
         runCatching { session?.close() }
         runCatching { device?.close() }
@@ -304,7 +333,6 @@ class CameraController(
 
     fun release() {
         close()
-        thread.quitSafely()
     }
 
     companion object {
@@ -317,7 +345,7 @@ class CameraController(
          * - physicalId 자체가 바로 열리는 카메라 → 그 카메라를 직접
          */
         fun resolveTarget(manager: CameraManager, cameraId: String, physicalId: String?): CameraTarget {
-            if (physicalId.isNullOrEmpty() || physicalId == cameraId) return CameraTarget(cameraId, null)
+            if (physicalId.isNullOrEmpty()) return CameraTarget(cameraId, null)
             val openable = manager.cameraIdList.toList()
             fun physicalsOf(id: String): Set<String> =
                 runCatching { manager.getCameraCharacteristics(id).physicalCameraIds }.getOrDefault(emptySet())
@@ -325,8 +353,7 @@ class CameraController(
             if (physicalId in physicalsOf(cameraId)) return CameraTarget(cameraId, physicalId)
             openable.firstOrNull { physicalId in physicalsOf(it) }?.let { return CameraTarget(it, physicalId) }
             if (physicalId in openable) return CameraTarget(physicalId, null)
-            Log.w(TAG, "렌즈 $physicalId 를 찾지 못해 카메라 $cameraId 로 엽니다")
-            return CameraTarget(cameraId, null)
+            throw IllegalArgumentException("렌즈 $physicalId 를 찾을 수 없습니다")
         }
     }
 }

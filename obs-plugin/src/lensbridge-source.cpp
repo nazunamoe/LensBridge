@@ -68,28 +68,14 @@ struct Settings {
 	bool ois_with_eis = true;
 	bool hdr = false;
 
-	/** 줌을 뺀 나머지가 같은가 → 줌만 바뀌었으면 재연결 없이 setZoom 으로 보낸다 */
-	bool same_except_zoom(const Settings &o) const
+	bool same_stream(const Settings &o) const
 	{
-		return adb_path == o.adb_path && serial == o.serial && port == o.port && camera_id == o.camera_id &&
-		       physical_id == o.physical_id && width == o.width && height == o.height && fps == o.fps &&
+		return adb_path == o.adb_path && serial == o.serial && port == o.port &&
+		       width == o.width && height == o.height && fps == o.fps &&
 		       codec == o.codec && bitrate_kbps == o.bitrate_kbps && stabilization == o.stabilization &&
 		       ois_with_eis == o.ois_with_eis && hdr == o.hdr;
 	}
 };
-
-/** 카메라 목록 값 "0" 또는 "0/2"(논리 0의 물리 렌즈 2)를 나눈다. */
-void split_camera_value(const std::string &value, std::string &camera, std::string &physical)
-{
-	const size_t slash = value.find('/');
-	if (slash == std::string::npos) {
-		camera = value.empty() ? "0" : value;
-		physical.clear();
-	} else {
-		camera = value.substr(0, slash);
-		physical = value.substr(slash + 1);
-	}
-}
 
 /** RAII obs_data_t */
 struct ObsData {
@@ -157,6 +143,8 @@ public:
 		Settings s;
 		s.adb_path = resolve_adb_path(obs_data_get_string(data, "adb_path"));
 		s.serial = obs_data_get_string(data, "serial");
+		if (s.serial.find(' ') != std::string::npos)
+			s.serial.resize(s.serial.find(' '));
 		s.port = int(obs_data_get_int(data, "port"));
 		split_camera_value(obs_data_get_string(data, "camera_id"), s.camera_id, s.physical_id);
 		s.zoom = obs_data_get_double(data, "zoom");
@@ -176,14 +164,21 @@ public:
 			old = settings_;
 			settings_ = s;
 		}
-		// 줌만 바뀌었고 스트리밍 중이면 세션을 끊지 않고 바로 보낸다 (슬라이더를 끌어도 끊김 없음)
-		if (streaming_ && s.same_except_zoom(old)) {
-			if (s.zoom != old.zoom) {
-				char msg[96];
-				snprintf(msg, sizeof(msg), "{\"type\":\"setZoom\",\"zoom\":%.3f}", s.zoom);
-				send_control(msg);
+		const bool lens_changed = s.camera_id != old.camera_id || s.physical_id != old.physical_id;
+		if (s.same_stream(old)) {
+			if (!lens_changed && s.zoom == old.zoom)
+				return;
+			if (streaming_ && (!lens_changed || live_lens_)) {
+				ObsData cmd(obs_data_create());
+				obs_data_set_string(cmd.d, "type", lens_changed ? "setLens" : "setZoom");
+				obs_data_set_double(cmd.d, "zoom", s.zoom);
+				if (lens_changed) {
+					obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
+					obs_data_set_string(cmd.d, "physicalCameraId", s.physical_id.c_str());
+				}
+				if (send_control(obs_data_get_json(cmd.d)))
+					return;
 			}
-			return;
 		}
 		generation_++;
 		interrupt();
@@ -235,6 +230,7 @@ private:
 	std::string lens_;
 	std::string caps_json_;
 	std::atomic<bool> streaming_{false};
+	std::atomic<bool> live_lens_{false};
 	std::atomic<uint64_t> generation_{0};
 	std::atomic<bool> stopping_{false};
 	std::thread worker_;
@@ -335,10 +331,9 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		const bool hevc = s.codec != "h264";
 		if (video_.connect("127.0.0.1", uint16_t(s.port), 2000) && video_.send_all(&kChannelVideo, 1) &&
 		    decoder_.open(hevc)) {
-			video_.set_recv_timeout(5000);
+			video_.set_recv_timeout(8500);
 			ts_anchored_ = false;
-			streaming_ = true;
-			set_status(T("Status.Streaming"));
+
 			LB_LOG(LOG_INFO, "스트림 수신 시작 (%s %dx%d@%d, 안정화 %s)", s.codec.c_str(), s.width,
 			       s.height, s.fps, s.stabilization.c_str());
 
@@ -413,10 +408,15 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 				if (std::string(obs_data_get_string(msg.d, "type")) != "capabilities")
 					continue;
 
+				live_lens_ = obs_data_get_bool(msg.d, "liveLens");
+				bool refresh;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
+					refresh = caps_json_ != line;
 					caps_json_ = line;
 				}
+				if (refresh)
+					obs_source_update_properties(source_);
 				obs_data_t *device = obs_data_get_obj(msg.d, "device");
 				obs_data_array_t *cams = obs_data_get_array(msg.d, "cameras");
 				LB_LOG(LOG_INFO, "연결됨: %s %s (SDK %lld), 카메라 %zu개",
@@ -505,7 +505,8 @@ void LensBridgeSource::handle_control(const std::string &line)
 		lens_ = buf;
 	} else if (type == "notice") {
 		LB_LOG(LOG_INFO, "폰 알림: %s", obs_data_get_string(msg.d, "message"));
-	} else if (type == "status") {
+		set_status(obs_data_get_string(msg.d, "message"));
+	} else if (type == "status" && streaming_) {
 		std::string lens;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -592,6 +593,8 @@ void LensBridgeSource::output_frame(const AVFrame *frame, int64_t pts_us)
 	out.timestamp = uint64_t(ts);
 
 	obs_source_output_video(source_, &out);
+	if (!streaming_.exchange(true))
+		set_status(T("Status.Streaming"));
 }
 
 // ------------------------------------------------------------------ 속성 창
@@ -618,19 +621,26 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_properties_add_text(props, "status_info", (std::string(T("Status")) + ": " + status).c_str(),
 				OBS_TEXT_INFO);
 
-	obs_property_t *dev = obs_properties_add_list(props, "serial", T("Device"), OBS_COMBO_TYPE_EDITABLE,
+	obs_property_t *dev = obs_properties_add_list(props, "serial", T("Device"), OBS_COMBO_TYPE_LIST,
 						      OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(dev, T("Device.Auto"), "");
+	bool found_device = s.serial.empty();
 	for (const auto &d : Adb(s.adb_path).devices()) {
+		found_device |= s.serial == d.serial;
 		const std::string label = d.serial + (d.model.empty() ? "" : " (" + d.model + ")") +
 					  (d.state == "device" ? "" : " [" + d.state + "]");
 		obs_property_list_add_string(dev, label.c_str(), d.serial.c_str());
 	}
 
+	if (!found_device)
+		obs_property_list_add_string(dev, s.serial.c_str(), s.serial.c_str());
+
 	// 카메라 목록: 마지막 capabilities 응답으로 채운다
-	obs_property_t *cam = obs_properties_add_list(props, "camera_id", T("Camera"), OBS_COMBO_TYPE_EDITABLE,
+	obs_property_t *cam = obs_properties_add_list(props, "camera_id", T("Camera"), OBS_COMBO_TYPE_LIST,
 						      OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(cam, T("Camera.AutoLens"), "0");
+	const auto selected = s.physical_id.empty() ? s.camera_id : s.camera_id + "/" + s.physical_id;
+	bool found_camera = selected == "0";
 	bool any_cam = false;
 	double zoom_min = 0.5, zoom_max = 10.0;
 	bool zoom_known = false;
@@ -657,6 +667,7 @@ obs_properties_t *LensBridgeSource::properties()
 				label += " · 10bit";
 			// 물리 렌즈는 "논리ID/물리ID" 로 보내 폰이 논리 카메라를 열고 렌즈를 지정하게 한다
 			const std::string value = parent.empty() ? id : parent + "/" + id;
+			found_camera |= value == selected;
 			if (value != "0")
 				obs_property_list_add_string(cam, label.c_str(), value.c_str());
 			any_cam = true;
@@ -677,7 +688,10 @@ obs_properties_t *LensBridgeSource::properties()
 	}
 	if (!any_cam) {
 		obs_property_list_add_string(cam, "1 (front)", "1");
+		found_camera |= selected == "1";
 	}
+	if (!found_camera)
+		obs_property_list_add_string(cam, selected.c_str(), selected.c_str());
 	obs_property_set_long_description(cam, T("Camera.Description"));
 
 	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.05);

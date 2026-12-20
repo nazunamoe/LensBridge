@@ -19,7 +19,7 @@ FLAG_KEYFRAME = 1 << 62
 HEADER = struct.Struct(">QI")
 
 CAPS = {
-    "type": "capabilities", "protocol": 1,
+    "type": "capabilities", "protocol": 1, "liveLens": True,
     "device": {"manufacturer": "Fake", "model": "LensBridge-Sim", "sdk": 35, "release": "15"},
     "cameras": [
         {"id": "0", "facing": "back", "logical": True, "physicalIds": ["2", "3"], "ois": True,
@@ -100,6 +100,10 @@ class Device:
                     self.fixed = msg.get("physicalCameraId")
                     self.send_lens(float(msg.get("zoom") or 1.0))
                     self.streaming.set()
+                elif t == "setLens" and self.config:
+                    self.config.update(msg)
+                    self.fixed = msg.get("physicalCameraId") or None
+                    self.send_lens(float(msg.get("zoom") or 1.0))
                 elif t == "setZoom":
                     if self.fixed:
                         self.send_control({"type": "notice", "message": "렌즈가 고정되어 있어 줌을 바꿀 수 없습니다"})

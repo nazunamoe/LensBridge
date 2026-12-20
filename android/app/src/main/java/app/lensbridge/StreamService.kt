@@ -54,6 +54,7 @@ class StreamService : Service(), StreamSession.Events {
         session = StreamSession(this, this)
         server = StreamServer(session)
         server.start()
+        active.value = session
         main.postDelayed(statusTick, STATUS_INTERVAL_MS)
         _state.value = "waiting"
     }
@@ -63,6 +64,7 @@ class StreamService : Service(), StreamSession.Events {
     override fun onDestroy() {
         main.removeCallbacks(statusTick)
         getSystemService(PowerManager::class.java).removeThermalStatusListener(thermalListener)
+        active.value = null
         server.stop()
         session.shutdown()
         if (wakeLock.isHeld) wakeLock.release()
@@ -111,6 +113,7 @@ class StreamService : Service(), StreamSession.Events {
         private const val NOTIF_ID = 1
         private const val STATUS_INTERVAL_MS = 5_000L
 
+        val active = MutableStateFlow<StreamSession?>(null)
         private val _state = MutableStateFlow("stopped")
         val state: StateFlow<String> = _state
     }

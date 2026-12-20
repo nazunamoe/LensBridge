@@ -102,6 +102,19 @@ static void test_adb_devices()
 	CHECK(devs[1].serial == "R5CX12345" && devs[1].state == "unauthorized" && devs[1].model.empty());
 }
 
+static void test_lens_values()
+{
+	std::string id, physical;
+	split_camera_value("0/12", id, physical);
+	CHECK(id == "0" && physical == "12");
+	split_camera_value("1", id, physical);
+	CHECK(id == "1" && physical.empty());
+	split_camera_value("2 · back · physical", id, physical);
+	CHECK(id == "0" && physical.empty());
+	split_camera_value("", id, physical);
+	CHECK(id == "0" && physical.empty());
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -109,6 +122,7 @@ int main()
 	test_header_rejects_huge();
 	test_line_splitter();
 	test_resolution();
+	test_lens_values();
 	test_adb_devices();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -130,4 +130,20 @@ inline bool parse_resolution(const std::string &s, int &w, int &h)
 	}
 }
 
+/** 카메라 목록 값 "0" 또는 "0/2"(논리 0의 물리 렌즈 2)를 나눈다. */
+inline void split_camera_value(std::string value, std::string &camera, std::string &physical)
+{
+	// 구버전 편집 목록에 저장된 설명에는 부모 ID가 없다. 자동 카메라로 복구한다.
+	if (value.find(' ') != std::string::npos)
+		value.clear();
+	const size_t slash = value.find('/');
+	if (slash == std::string::npos) {
+		camera = value.empty() ? "0" : value;
+		physical.clear();
+	} else {
+		camera = value.substr(0, slash);
+		physical = value.substr(slash + 1);
+	}
+}
+
 } // namespace lensbridge
