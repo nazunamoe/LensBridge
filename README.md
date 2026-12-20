@@ -45,10 +45,16 @@ LensBridge/
 | 워크플로 | 산출물 | 내용 |
 | --- | --- | --- |
 | Android | `LensBridge-debug-apk` | 폰에 바로 설치할 디버그 APK, `lint-report` |
+| OBS plugin & tools | `LensBridge-OBS-Windows-Setup` | **Windows 설치기** `LensBridge-OBS-<버전>-Setup.exe` (권장) |
 | OBS plugin & tools | `LensBridge-OBS-33.0.3-Windows-x64` | **Windows 설치용**: `lensbridge.dll` + 로케일 + adb 동봉, `설치방법.txt` |
 | OBS plugin & tools | `lensbridge-obs-plugin-linux` | Linux용 `lensbridge.so` + 로케일 |
 
 ### Windows OBS에 설치
+
+**설치기(권장):** `LensBridge-OBS-Windows-Setup` 의 `Setup.exe` 실행 → OBS 설치 폴더를 자동으로 찾아 설치한다.
+제거는 Windows 설정 → 앱에서 "LensBridge for OBS". 서명되지 않은 exe라 SmartScreen 경고가 뜨면 "추가 정보 → 실행".
+
+**수동(zip):**
 
 1. Actions에서 `LensBridge-OBS-…-Windows-x64` 를 받아 압축을 푼다.
 2. OBS를 끄고, 안의 `obs-plugins`, `data` 폴더를 OBS 설치 폴더(기본 `C:\Program Files\obs-studio`)에 덮어쓴다.
