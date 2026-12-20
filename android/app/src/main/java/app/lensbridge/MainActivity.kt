@@ -5,21 +5,25 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.util.Size
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,19 +34,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 최소 UI: 권한 요청, 서비스 시작/중지, 상태 표시, OLED 보호용 검은 화면.
+ * 카메라 미리보기와 송출 설정 오버레이.
  * PC 플러그인은 `am start -a app.lensbridge.START` 로 이 화면을 띄워 서비스를 자동 시작한다.
  */
 class MainActivity : Activity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var statusView: TextView
-    private lateinit var toggleButton: Button
+    private lateinit var toggleButton: TextView
     private lateinit var root: FrameLayout
-    private lateinit var panel: View
+    private lateinit var resolution: TextView
+    private lateinit var rate: TextView
+    private lateinit var quality: TextView
+    private val stops = mutableListOf<Pair<Float, TextView>>()
+    private val accent = Color.rgb(255, 213, 72)
     private var preview: Surface? = null
     private lateinit var previewView: SurfaceView
-    private lateinit var lensButton: Button
+    private lateinit var lensButton: TextView
     private lateinit var lensInfo: TextView
     private lateinit var zoomBar: SeekBar
     private var blackout: View? = null
@@ -55,12 +63,13 @@ class MainActivity : Activity() {
         scope.launch {
             StreamService.state.collect { state ->
                 statusView.text = when (state) {
-                    "waiting" -> "PC 연결 대기 중\nOBS에서 LensBridge 소스를 추가하세요"
+                    "waiting" -> "●  USB 대기"
                     "connected" -> "PC 연결됨"
-                    "streaming" -> "OBS로 스트리밍 중"
+                    "streaming" -> "●  OBS"
                     else -> "중지됨"
                 }
-                toggleButton.text = if (state == "stopped") "서비스 시작" else "서비스 중지"
+                statusView.setTextColor(if (state == "streaming") Color.rgb(97, 242, 167) else Color.WHITE)
+                toggleButton.text = if (state == "stopped") "시작" else "중지"
             }
         }
 
@@ -91,22 +100,52 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
+
+    private fun chip(label: String, action: (() -> Unit)? = null) = TextView(this).apply {
+        text = label
+        textSize = 13f
+        setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        minHeight = dp(48)
+        minWidth = dp(48)
+        setPadding(dp(6), 0, dp(6), 0)
+        setTextColor(Color.WHITE)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf()),
+                intArrayOf(0xCC514931.toInt(), 0xAF13171C.toInt())))
+        }
+        if (action != null) setOnClickListener { action() }
+    }
+
+    private fun row(vararg items: View) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER
+        for (item in items) addView(item, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            marginStart = dp(2)
+            marginEnd = dp(2)
+        })
+    }
+
+    private fun strip(top: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val edge = if (top) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP
+        background = GradientDrawable(edge, intArrayOf(0xDD000000.toInt(), 0x22000000))
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+    }
+
     private fun buildUi() {
-        statusView = TextView(this).apply {
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 8)
+        statusView = chip("대기")
+        toggleButton = chip("시작") {
+            if (StreamService.state.value != "stopped")
+                stopService(Intent(this, StreamService::class.java))
+            else if (hasPermissions()) startStreamService()
+            else requestPermissions(requiredPermissions(), REQ_PERMS)
         }
-        toggleButton = Button(this).apply {
-            setOnClickListener {
-                if (StreamService.state.value == "stopped") startStreamService()
-                else stopService(Intent(this@MainActivity, StreamService::class.java))
-            }
-        }
-        val dimButton = Button(this).apply {
-            text = "화면 가리기"
-            setOnClickListener { showBlackout() }
-        }
+        val dimButton = chip("화면 가리기") { showBlackout() }
+        resolution = chip("해상도") { showModes(false) }
+        rate = chip("FPS") { showModes(true) }
+        quality = chip("화질") { showQuality() }
         previewView = SurfaceView(this).apply {
             holder.setFixedSize(1280, 720)
             holder.addCallback(object : SurfaceHolder.Callback {
@@ -132,13 +171,30 @@ class MainActivity : Activity() {
                     previewView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
             }
         }
-        lensInfo = TextView(this).apply { gravity = Gravity.CENTER; textSize = 16f }
-        lensButton = Button(this).apply {
-            text = "렌즈 선택"
-            setOnClickListener { showLenses() }
+        lensInfo = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        lensButton = chip("렌즈") { showLenses() }
+        val presets = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            for (value in listOf(0.5f, 1f, 2f, 3f, 5f)) {
+                val button = chip(if (value < 1f) "0.5×" else "${value.toInt()}×") {
+                    val session = StreamService.active.value ?: return@chip
+                    session.zoom(value.coerceAtLeast(session.lens.value.min))
+                }
+                stops.add(value to button)
+                addView(button, LinearLayout.LayoutParams(0, dp(48), 1f))
+            }
         }
         zoomBar = SeekBar(this).apply {
-            max = 500
+            contentDescription = "카메라 줌"
+            thumbTintList = ColorStateList.valueOf(accent)
+            progressTintList = ColorStateList.valueOf(accent)
+            max = 1000
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
@@ -150,18 +206,16 @@ class MainActivity : Activity() {
                 }
             })
         }
-        val buttons = LinearLayout(this).apply {
-            for (button in listOf(lensButton, dimButton, toggleButton))
-                addView(button, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 16, 24, 16)
-            addView(statusView)
-            addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+        val settingsRow = row(resolution, rate, quality)
+        val actions = row(statusView, dimButton, toggleButton)
+        val top = strip(true).apply { addView(settingsRow) }
+        val bottom = strip(false).apply {
             addView(lensInfo)
-            addView(zoomBar)
-            addView(buttons)
+            addView(row(lensButton, presets).apply {
+                presets.layoutParams = LinearLayout.LayoutParams(0, -2, 2.7f)
+            })
+            addView(zoomBar, LinearLayout.LayoutParams(-1, dp(44)))
+            addView(actions)
         }
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -171,21 +225,118 @@ class MainActivity : Activity() {
                     insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
                 insets
             }
-            addView(panel)
+            // Move the service controls beside the format controls on wide screens.
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val wide = width - paddingLeft - paddingRight >= dp(600)
+                if (wide != (actions.parent === top)) {
+                    (actions.parent as LinearLayout).removeView(actions)
+                    top.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                    if (wide) {
+                        settingsRow.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                        top.addView(actions, LinearLayout.LayoutParams(0, -2, 1f))
+                    } else {
+                        settingsRow.layoutParams = LinearLayout.LayoutParams(-1, -2)
+                        bottom.addView(actions, LinearLayout.LayoutParams(-1, -2))
+                    }
+                }
+            }
+            addView(stage, FrameLayout.LayoutParams(-1, -1))
+            addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         }
         setContentView(root)
     }
 
     private fun renderLens(state: StreamSession.LensState) {
-        lensButton.isEnabled = state.ready
-        zoomBar.isEnabled = state.ready && state.physical == null && state.max > state.min
+        val cfg = state.settings
+        for (button in listOf(resolution, rate, quality, lensButton)) {
+            button.isEnabled = state.ready
+            button.alpha = if (state.ready) 1f else 0.6f
+        }
+        resolution.text = cfg?.let { sizeName(it.height) } ?: "해상도"
+        rate.text = cfg?.let { "${it.fps} FPS" } ?: "FPS"
+        quality.text = cfg?.let { bitrateLabel(it.bitrateKbps) } ?: "화질"
+        quality.contentDescription = "전송 화질 ${quality.text}"
+        resolution.contentDescription = "해상도 ${resolution.text}"
+        rate.contentDescription = "목표 프레임 ${rate.text}"
+        quality.setTextColor(if (state.throttled) Color.rgb(255, 152, 85) else accent)
+        lensButton.text = if (state.ready) "렌즈 ${state.active.ifBlank { state.id }} ▾" else "렌즈"
+        val canZoom = state.ready && state.physical == null && state.max > state.min
+        zoomBar.isEnabled = canZoom
+        zoomBar.visibility = if (canZoom) View.VISIBLE else View.GONE
         if (!zoomBar.isPressed && state.max > state.min)
             zoomBar.progress = ((state.zoom - state.min) / (state.max - state.min) * zoomBar.max).roundToInt()
-        val mode = if (state.physical == null) "자동" else "고정 · 줌은 자동에서 가능"
-        val label = if (state.ready)
-            "렌즈 ${state.active.ifBlank { state.id }} · $mode · %.2f×".format(state.zoom)
-        else if (state.message.isBlank()) "OBS 송출 시작 후 미리보기가 표시됩니다" else ""
-        lensInfo.text = listOf(label, state.message).filter { it.isNotBlank() }.joinToString("\n")
+        for ((value, button) in stops) {
+            val z = if (value < 1f) state.min else value
+            button.visibility = if (canZoom && z in state.min..state.max && (value >= 1f || z < 1f))
+                View.VISIBLE else View.GONE
+            if (value < 1f) button.text = "%.1f×".format(z)
+            button.setTextColor(if (kotlin.math.abs(state.zoom - z) < 0.04f) accent else Color.WHITE)
+        }
+        val mode = if (state.physical == null) "자동" else "렌즈 고정"
+        val label = if (state.ready && cfg != null)
+            "${if (cfg.isHevc) "HEVC" else "H.264"}   ·   $mode   ·   %.2f×".format(state.zoom)
+        else if (state.message.isNotBlank()) "" else if (cfg != null) "영상 설정 적용 중…" else "OBS에서 LensBridge 소스를 연결하세요"
+        lensInfo.text = listOf(label, if (state.throttled) "발열로 화질 제한 중" else "", state.message)
+            .filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    private fun sizeName(h: Int) = if (h == 2160) "4K" else "${h}p"
+    private fun bitrateLabel(kbps: Int) = if (kbps % 1000 == 0) "${kbps / 1000} Mbps"
+        else "%.1f Mbps".format(kbps / 1000.0)
+
+    private fun choices(title: String, labels: List<String>, selected: Int, applyChoice: (Int) -> Unit) {
+        if (labels.isEmpty()) {
+            Toast.makeText(this, "선택 가능한 설정이 없습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title)
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { d, i ->
+                d.dismiss()
+                applyChoice(i)
+            }.create()
+        dialog.window?.setGravity(Gravity.BOTTOM)
+        dialog.show()
+    }
+
+    private fun showQuality() {
+        val session = StreamService.active.value ?: return
+        val state = session.lens.value
+        val cfg = state.settings ?: return
+        val levels = (listOf(5, 10, 15, 20, 30, 40, 60, 80, 100).map { it * 1000 } + cfg.bitrateKbps)
+            .distinct().sorted().filter { !state.throttled || it <= cfg.bitrateKbps }
+        choices("전송 화질 · 목표 비트레이트", levels.map { bitrateLabel(it) },
+            levels.indexOf(cfg.bitrateKbps)) { session.quality(levels[it]) }
+    }
+
+    private fun showModes(fpsOnly: Boolean) {
+        val session = StreamService.active.value ?: return
+        val cfg = session.lens.value.settings ?: return
+        scope.launch {
+            val modes = withContext(Dispatchers.IO) {
+                runCatching { videoModes(applicationContext, cfg) }.getOrDefault(emptyMap())
+            }
+            if (isFinishing || isDestroyed || StreamService.active.value !== session) return@launch
+            val current = Size(cfg.width, cfg.height)
+            if (fpsOnly) {
+                val rates = modes[current].orEmpty()
+                choices("목표 프레임 · ${sizeName(cfg.height)}", rates.map { "$it FPS" },
+                    rates.indexOf(cfg.fps)) { session.videoMode(cfg.width, cfg.height, rates[it], cfg) }
+            } else {
+                val sizes = modes.keys.toList()
+                fun target(size: Size): Int {
+                    val rates = modes.getValue(size)
+                    return rates.lastOrNull { it <= cfg.fps } ?: rates.first()
+                }
+                choices("송출 해상도", sizes.map {
+                    "${sizeName(it.height)}   ·   ${it.width}×${it.height}   ·   ${target(it)} FPS"
+                }, sizes.indexOf(current)) {
+                    val size = sizes[it]
+                    session.videoMode(size.width, size.height, target(size), cfg)
+                }
+            }
+        }
     }
 
     private fun showLenses() {
@@ -210,13 +361,18 @@ class MainActivity : Activity() {
                 val focal = if (c.has("focalLength")) " · %.1f mm".format(c.getDouble("focalLength")) else ""
                 "$direction ${c.getString("id")} · $kind$focal"
             }
-            AlertDialog.Builder(this@MainActivity).setTitle("카메라 / 렌즈")
-                .setItems(labels) { _, i ->
-                    val c = cameras.getJSONObject(i)
-                    val id = c.getString("id")
-                    if (c.has("physicalOf")) session.selectLens(c.getString("physicalOf"), id)
-                    else session.selectLens(id, null)
-                }.show()
+            val state = session.lens.value
+            val index = labels.indices.indexOfFirst { i ->
+                val c = cameras.getJSONObject(i)
+                if (state.physical == null) !c.has("physicalOf") && c.getString("id") == state.id
+                else c.optString("physicalOf") == state.id && c.getString("id") == state.physical
+            }
+            choices("카메라 / 렌즈", labels.toList(), index) { i ->
+                val c = cameras.getJSONObject(i)
+                val id = c.getString("id")
+                if (c.has("physicalOf")) session.selectLens(c.getString("physicalOf"), id)
+                else session.selectLens(id, null)
+            }
         }
     }
 

@@ -31,6 +31,7 @@ class StreamSession(
         val id: String = "", val physical: String? = null, val active: String = "",
         val zoom: Float = 1f, val min: Float = 1f, val max: Float = 1f,
         val message: String = "", val ready: Boolean = false,
+        val settings: StreamConfig? = null, val throttled: Boolean = false,
     )
     val lens = MutableStateFlow(LensState())
     private val thread = HandlerThread("lb-session").apply { start() }
@@ -38,6 +39,7 @@ class StreamSession(
     private var preview: Surface? = null
     private var lastGood: StreamConfig? = null
     private var pending: JSONObject? = null
+    private var changingFormat = false
     private var recovering = false
     private var closed = false
 
@@ -155,13 +157,7 @@ class StreamSession(
                 val cfg = StreamConfig.fromJson(msg)
                 changeLens(cfg.cameraId, cfg.physicalCameraId, cfg.zoom)
             }
-            "setBitrate" -> {
-                val kbps = msg.optInt("bitrateKbps", 0)
-                if (kbps > 0) {
-                    encoder?.setBitrate(kbps)
-                    current = current?.copy(bitrateKbps = kbps)
-                }
-            }
+            "setBitrate" -> changeBitrate(msg.optInt("bitrateKbps", 0))
             "ping" -> send(
                 JSONObject()
                     .put("type", "pong")
@@ -194,6 +190,57 @@ class StreamSession(
         handler.post { changeZoom(value) }
     }
 
+    fun quality(kbps: Int) {
+        handler.post { if (lens.value.ready) changeBitrate(kbps) }
+    }
+
+    private fun changeBitrate(kbps: Int, thermal: Boolean = false) {
+        val cfg = current ?: return
+        when {
+            kbps !in 500..200_000 -> onCameraNotice("비트레이트 범위를 확인하세요")
+            thermalThrottled && kbps > cfg.bitrateKbps -> onCameraNotice("발열로 화질을 제한하고 있습니다")
+            encoder?.setBitrate(kbps) != true -> onCameraNotice("인코더가 화질 변경을 거부했습니다")
+            else -> {
+                if (thermal) thermalThrottled = true
+                current = cfg.copy(bitrateKbps = kbps)
+                lastGood = lastGood?.copy(bitrateKbps = kbps)
+                pending?.put("bitrateKbps", kbps)
+                lens.value = lens.value.copy(settings = current, throttled = thermalThrottled)
+                send(JSONObject().put("type", "notice").put("message", "비트레이트 ${kbps} kbps"))
+            }
+        }
+    }
+
+    fun videoMode(width: Int, height: Int, fps: Int, expected: StreamConfig) {
+        handler.post {
+            val cfg = current ?: return@post
+            if (!lens.value.ready || cfg.cameraId != expected.cameraId ||
+                cfg.physicalCameraId != expected.physicalCameraId) return@post
+            val next = cfg.copy(width = width, height = height, fps = fps)
+            if (next != cfg) replaceEncoder(next)
+        }
+    }
+
+    // Keep the control/video sockets and codec. New parameter sets precede the first keyframe.
+    private fun replaceEncoder(config: StreamConfig) {
+        changingFormat = true
+        lens.value = lens.value.copy(ready = false, message = "영상 설정 적용 중…")
+        camera?.release()
+        camera = null
+        pending = null
+        encoder?.stop()
+        encoder = null
+        try {
+            synchronized(videoLock) { videoNeedsKeyframe = true }
+            val enc = VideoEncoder(config, this)
+            encoder = enc
+            enc.start()
+            openCamera(config)
+        } catch (e: Exception) {
+            onCameraError("영상 설정 실패: ${e.message}")
+        }
+    }
+
     private fun changeZoom(value: Float) {
         if (!value.isFinite() || value <= 0) return
         if (current?.physicalCameraId != null) {
@@ -206,6 +253,7 @@ class StreamSession(
 
     private fun changeLens(id: String, physical: String?, zoom: Float) {
         val cfg = current ?: return
+        if (changingFormat) return
         if (cfg.cameraId == id && cfg.physicalCameraId == physical) {
             if (physical == null) changeZoom(zoom)
             return
@@ -242,7 +290,7 @@ class StreamSession(
             val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
             val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
-            lens.value = LensState(id = target.openId, min = range?.lower ?: 1f,
+            lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
                 max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
             val cam = CameraController(context, this, handler, preview)
             camera = cam
@@ -265,6 +313,7 @@ class StreamSession(
     }
 
     private fun stopStream() {
+        changingFormat = false
         lastGood = null
         pending = null
         recovering = false
@@ -347,9 +396,10 @@ class StreamSession(
         val fixed = active.takeIf { info.optBoolean("fixed") }
         val state = lens.value.copy(active = active, physical = fixed, ready = true,
             zoom = info.optDouble("zoom", 1.0).toFloat())
-        lens.value = state
         current = current?.copy(cameraId = state.id, physicalCameraId = fixed, zoom = state.zoom)
+        lens.value = state.copy(settings = current, throttled = thermalThrottled)
         lastGood = current
+        changingFormat = false
         recovering = false
         pending?.let { applied ->
             applied.put("physicalCameraId", fixed ?: JSONObject.NULL).put("zoom", state.zoom.toDouble())
@@ -372,8 +422,8 @@ class StreamSession(
         val previous = lastGood
         if (!recovering && previous != null) {
             recovering = true
-            openCamera(previous.copy(bitrateKbps = current?.bitrateKbps ?: previous.bitrateKbps))
-            onCameraNotice("$message · 이전 렌즈 복구 시도")
+            if (changingFormat) replaceEncoder(previous) else openCamera(previous)
+            if (current != null) onCameraNotice("$message · 이전 설정 복구 시도")
         } else {
             fail(message)
         }
@@ -389,11 +439,7 @@ class StreamSession(
     private fun updateStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
         val cfg = current
         if (cfg != null && !thermalThrottled && thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
-            thermalThrottled = true
-            val lowered = (cfg.bitrateKbps * 0.7).toInt()
-            encoder?.setBitrate(lowered)
-            current = cfg.copy(bitrateKbps = lowered)
-            Log.w(TAG, "발열 상태 $thermalStatus → 비트레이트 ${lowered}kbps")
+            changeBitrate((cfg.bitrateKbps * 0.7).toInt().coerceAtLeast(500), thermal = true)
         }
         send(
             JSONObject()

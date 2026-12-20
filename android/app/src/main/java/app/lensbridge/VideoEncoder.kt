@@ -170,11 +170,11 @@ class VideoEncoder(
         }
     }
 
-    fun setBitrate(kbps: Int) {
-        if (!running) return
-        runCatching {
+    fun setBitrate(kbps: Int): Boolean {
+        if (!running) return false
+        return runCatching {
             codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, kbps * 1000) })
-        }
+        }.isSuccess
     }
 
     fun stop() {
