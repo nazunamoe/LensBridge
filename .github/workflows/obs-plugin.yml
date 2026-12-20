@@ -3,9 +3,9 @@ name: OBS plugin & tools
 on:
   push:
     branches: [main]
-    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**']
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**', '.github/installer/**']
   pull_request:
-    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**']
+    paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**', '.github/installer/**']
   workflow_dispatch:
 
 concurrency:
@@ -86,4 +86,10 @@ jobs:
         with:
           name: LensBridge-OBS-${{ env.OBS_VERSION }}-Windows-x64
           path: _win/dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LensBridge-OBS-Windows-Setup
+          path: _win/installer/*.exe
           if-no-files-found: error

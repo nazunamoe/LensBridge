@@ -199,3 +199,25 @@ Get-ChildItem -Recurse $dist | Where-Object { -not $_.PSIsContainer } | ForEach-
     "{0,10:N0}  {1}" -f $_.Length, $_.FullName.Substring($dist.Length + 1)
 }
 EndStep
+
+# ---------------------------------------------------------------- 9. 설치기 (Inno Setup)
+Step '설치기 (Inno Setup)'
+$iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) {
+    choco install innosetup -y --no-progress | Out-Host
+    $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $iscc) { throw 'Inno Setup(ISCC.exe)을 찾지 못함' }
+$innoDir = Split-Path $iscc
+$defines = @()
+if (Test-Path (Join-Path $innoDir 'Languages\Korean.isl')) { $defines += '/DHasKorean' }
+else { Write-Host '::warning::Inno Setup에 Korean.isl 이 없어 영어 설치기만 만듭니다' }
+
+$appVersion = (Select-String -Path obs-plugin\CMakeLists.txt -Pattern 'project\(lensbridge VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+$installerOut = Join-Path $work 'installer'
+& $iscc /Q @defines "/DAppVersion=$appVersion" "/DObsVersion=$ObsVersion" "/DDistDir=$dist" "/DOutputDir=$installerOut" .github\installer\lensbridge.iss
+if ($LASTEXITCODE -ne 0) { throw "ISCC 실패 ($LASTEXITCODE)" }
+Get-ChildItem $installerOut | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.Name }
+EndStep
