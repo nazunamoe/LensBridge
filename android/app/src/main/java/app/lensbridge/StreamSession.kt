@@ -356,7 +356,7 @@ class StreamSession(
         camera?.setLock(lock)
     }
 
-    private fun onFocusChanged(point: PointF?, locked: Boolean) {
+    private fun handleFocusChanged(point: PointF?, locked: Boolean) {
         focusPoint = point
         aeAfLocked = locked
         lens.value = lens.value.copy(focusPoint = point, aeAfLocked = locked)
@@ -522,7 +522,7 @@ class StreamSession(
         override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
         override fun onPreviewStall() = onSession { this@StreamSession.handlePreviewStall() }
         override fun onFocusChanged(point: PointF?, locked: Boolean) =
-            onSession { this@StreamSession.onFocusChanged(point, locked) }
+            onSession { this@StreamSession.handleFocusChanged(point, locked) }
         override fun onFrameMeta(meta: JSONObject) {
             if (camera === owner) this@StreamSession.onFrameMeta(meta)
         }

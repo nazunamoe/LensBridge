@@ -10,6 +10,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.util.Size
@@ -20,6 +22,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -119,16 +122,46 @@ class MainActivity : Activity() {
         minWidth = dp(48)
         setPadding(dp(6), 0, dp(6), 0)
         setTextColor(Color.WHITE)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
-            setColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf()),
-                intArrayOf(0xCC514931.toInt(), 0xAF13171C.toInt())))
+        setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat() / 2, 0xB3000000.toInt()) // 밝은 장면에서도 글자가 보이게
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), glass(pressed = true))
+            addState(intArrayOf(), glass(pressed = false))
         }
+        elevation = dp(3).toFloat()
+        outlineProvider = ViewOutlineProvider.BACKGROUND
         if (action != null) setOnClickListener { action() }
+    }
+
+    /**
+     * 리퀴드 글래스에 착안한 버튼 배경: 젖빛 틴트 + 위쪽 반사광 + 밝은 테두리.
+     * 미리보기(SurfaceView)는 별도 하드웨어 레이어라 실제 배경 블러를 걸 수 없어서, 틴트를 충분히 진하게 해
+     * 블러를 건 것처럼 뒤 영상이 묻히고 글자가 잘 보이게 한다.
+     */
+    private fun glass(pressed: Boolean): LayerDrawable {
+        val r = dp(22).toFloat()
+        return LayerDrawable(
+            arrayOf(
+                GradientDrawable().apply { // 젖빛 틴트 (블러 대신 뒤 영상을 가린다)
+                    cornerRadius = r
+                    setColor(if (pressed) 0xC24A4F58.toInt() else 0xA6252A31.toInt())
+                },
+                GradientDrawable( // 위쪽 반사광
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x47FFFFFF, 0x0FFFFFFF, 0x00FFFFFF, 0x0AFFFFFF),
+                ).apply { cornerRadius = r },
+                GradientDrawable().apply { // 유리 가장자리
+                    cornerRadius = r
+                    setColor(Color.TRANSPARENT)
+                    setStroke(maxOf(1, dp(1)), if (pressed) 0x80FFFFFF.toInt() else 0x52FFFFFF)
+                },
+            ),
+        ).apply { setLayerInset(1, dp(1), dp(1), dp(1), dp(1)) }
     }
 
     private fun row(vararg items: View) = LinearLayout(this).apply {
         gravity = Gravity.CENTER
+        clipChildren = false
+        clipToPadding = false
         for (item in items) addView(item, LinearLayout.LayoutParams(0, -2, 1f).apply {
             marginStart = dp(2)
             marginEnd = dp(2)
@@ -138,8 +171,11 @@ class MainActivity : Activity() {
     private fun strip(top: Boolean) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val edge = if (top) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP
-        background = GradientDrawable(edge, intArrayOf(0xDD000000.toInt(), 0x22000000))
-        setPadding(dp(8), dp(6), dp(8), dp(6))
+        // 버튼마다 유리 틴트가 있으니 가장자리 그늘은 옅게
+        background = GradientDrawable(edge, intArrayOf(0x99000000.toInt(), 0x00000000))
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        clipToPadding = false // 버튼 그림자가 잘리지 않게
+        clipChildren = false
     }
 
     private fun buildUi() {
