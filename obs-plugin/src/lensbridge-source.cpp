@@ -62,7 +62,7 @@ struct Settings {
 	int width = 1920;
 	int height = 1080;
 	int fps = 30;
-	std::string codec = "hevc";
+	std::string codec = "h264"; // HEVC는 PC에서 CPU 디코딩이 무거워 지연이 쌓이기 쉽다
 	int bitrate_kbps = 30000;
 	std::string stabilization = "preview";
 	bool ois_with_eis = true;
@@ -709,8 +709,8 @@ obs_properties_t *LensBridgeSource::properties()
 
 	obs_property_t *codec = obs_properties_add_list(props, "codec", T("Codec"), OBS_COMBO_TYPE_LIST,
 							OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(codec, "HEVC (H.265)", "hevc");
 	obs_property_list_add_string(codec, "H.264", "h264");
+	obs_property_list_add_string(codec, "HEVC (H.265)", "hevc");
 
 	obs_property_t *br = obs_properties_add_int_slider(props, "bitrate", T("Bitrate"), 2000, 100000, 1000);
 	obs_property_int_set_suffix(br, " kbps");
@@ -772,7 +772,7 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "zoom", 1.0);
 	obs_data_set_default_string(settings, "resolution", "1920x1080");
 	obs_data_set_default_int(settings, "fps", 30);
-	obs_data_set_default_string(settings, "codec", "hevc");
+	obs_data_set_default_string(settings, "codec", "h264");
 	obs_data_set_default_int(settings, "bitrate", 30000);
 	obs_data_set_default_string(settings, "stabilization", "preview");
 	obs_data_set_default_bool(settings, "ois_with_eis", true);
