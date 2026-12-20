@@ -32,6 +32,7 @@ class StreamSession(
         val zoom: Float = 1f, val min: Float = 1f, val max: Float = 1f,
         val message: String = "", val ready: Boolean = false,
         val settings: StreamConfig? = null, val throttled: Boolean = false,
+        val previewOff: Boolean = false, // 이 렌즈는 미리보기 없이 송출 중 (폰 화면에 안내를 덮는다)
     )
     val lens = MutableStateFlow(LensState())
     private val thread = HandlerThread("lb-session").apply { start() }
@@ -311,7 +312,7 @@ class StreamSession(
             val noPreview = lensKey(config) in previewStalls
             lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
                 max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f,
-                message = if (noPreview) PREVIEW_OFF_MESSAGE else "")
+                previewOff = noPreview)
             val camEvents = CameraEvents()
             val cam = CameraController(context, camEvents, cameraHandler, preview.takeUnless { noPreview })
             camEvents.owner = cam

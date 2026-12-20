@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private val accent = Color.rgb(255, 213, 72)
     private var preview: Surface? = null
     private lateinit var previewView: SurfaceView
+    private lateinit var previewOffCover: TextView
     private lateinit var lensButton: TextView
     private lateinit var lensInfo: TextView
     private lateinit var zoomBar: SeekBar
@@ -161,8 +162,20 @@ class MainActivity : Activity() {
                 }
             })
         }
+        // 미리보기를 끈 렌즈에서는 SurfaceView에 마지막 프레임이 남아 멈춘 것처럼 보이므로 덮는다.
+        // SurfaceView를 숨기면 Surface가 사라져 카메라를 다시 열게 되니 숨기지 않는다.
+        previewOffCover = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.BLACK)
+            text = "이 렌즈는 폰 미리보기를 볼 수 없습니다 (기기 제한)\nOBS 송출은 계속됩니다"
+            visibility = View.GONE
+        }
         val stage = FrameLayout(this).apply {
             addView(previewView, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+            addView(previewOffCover, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 val ratio = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
                     16f / 9 else 9f / 16
@@ -250,6 +263,7 @@ class MainActivity : Activity() {
 
     private fun renderLens(state: StreamSession.LensState) {
         val cfg = state.settings
+        previewOffCover.visibility = if (state.previewOff) View.VISIBLE else View.GONE
         for (button in listOf(resolution, rate, quality, lensButton)) {
             button.isEnabled = state.ready
             button.alpha = if (state.ready) 1f else 0.6f
