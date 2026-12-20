@@ -41,6 +41,7 @@ class CapabilityProbe(private val context: Context) {
             .put("type", "capabilities")
             .put("protocol", Protocol.VERSION)
             .put("liveLens", true)
+            .put("liveReconfig", true) // 해상도·FPS 등을 재연결 없이 바꿀 수 있음
             .put("device", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
                 .put("model", Build.MODEL)

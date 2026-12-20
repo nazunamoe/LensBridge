@@ -38,6 +38,15 @@ class LiveLensTest(unittest.TestCase):
                     pts = frame()
                     self.assertGreater(pts, last)
                     last = pts
+                # 재연결 없이 해상도·FPS 변경: started가 다시 오고 영상은 같은 채널로 이어진다
+                conn.send({"type": "reconfigure", "cameraId": "0", "physicalCameraId": "", "zoom": 1,
+                           "width": 1280, "height": 720, "fps": 60, "codec": "hevc", "bitrateKbps": 8000,
+                           "stabilization": "off", "oisWithEis": True, "hdr": False})
+                started = conn.recv()
+                self.assertEqual(started["type"], "started")
+                self.assertEqual(started["applied"]["width"], 1280)
+                self.assertEqual(conn.recv()["type"], "lens")
+                self.assertGreater(frame(), last)
                 conn.send({"type": "stop"})
                 self.assertEqual(conn.recv()["type"], "stopped")
 

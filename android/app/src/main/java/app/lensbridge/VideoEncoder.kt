@@ -18,7 +18,14 @@ class VideoEncoder(
     private val sink: PacketSink,
 ) {
     fun interface PacketSink {
-        fun onPacket(ptsUs: Long, flags: Long, data: ByteArray)
+        /**
+         * @param framed 앞 [HEADER_ROOM]바이트를 비워 둔 패킷. 받는 쪽이 그 자리에 헤더를 써서 그대로 보낸다
+         *   (인코더 버퍼에서 한 번만 복사).
+         */
+        fun onPacket(ptsUs: Long, flags: Long, framed: ByteArray)
+
+        /** 인코더가 오류로 멈췄다 (출력 루프가 끝남). 받는 쪽이 바로 복구하게 한다. */
+        fun onEncoderError(message: String) {}
     }
 
     private lateinit var codec: MediaCodec
@@ -133,31 +140,35 @@ class VideoEncoder(
                         // 대부분 CODEC_CONFIG 버퍼로도 오지만, csd로만 주는 인코더 대비
                         if (configData == null) configFromFormat(codec.outputFormat)?.let {
                             configData = it
-                            if (!detached) sink.onPacket(0, Protocol.FLAG_CONFIG, it)
+                            if (!detached) sink.onPacket(0, Protocol.FLAG_CONFIG, ByteArray(HEADER_ROOM) + it)
                         }
                     }
                 }
             }
-        } catch (e: IllegalStateException) {
-            if (running) DiagLog.e(TAG, "인코더 루프 오류", e)
+        } catch (e: IllegalStateException) { // MediaCodec.CodecException 포함
+            if (running) {
+                DiagLog.e(TAG, "인코더 루프 오류", e)
+                // 멈춤 감시(4초)를 기다리지 않고 바로 알린다. 이미 바뀐 인코더면 알리지 않는다.
+                if (!detached) sink.onEncoderError(e.message ?: e.javaClass.simpleName)
+            }
         }
     }
 
     private fun emit(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
         buffer.position(info.offset)
         buffer.limit(info.offset + info.size)
-        val bytes = ByteArray(info.size)
-        buffer.get(bytes)
+        val framed = ByteArray(HEADER_ROOM + info.size)
+        buffer.get(framed, HEADER_ROOM, info.size)
 
         val flags = when {
             info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0 -> {
-                configData = bytes
+                configData = framed.copyOfRange(HEADER_ROOM, framed.size)
                 Protocol.FLAG_CONFIG
             }
             info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0 -> Protocol.FLAG_KEYFRAME
             else -> 0L
         }
-        sink.onPacket(info.presentationTimeUs, flags, bytes)
+        sink.onPacket(info.presentationTimeUs, flags, framed)
     }
 
     private fun configFromFormat(format: MediaFormat): ByteArray? {
@@ -195,5 +206,7 @@ class VideoEncoder(
 
     companion object {
         private const val TAG = "LB.Encoder"
+        /** 패킷 앞에 비워 두는 헤더 자리 (pts|flags 8 + 크기 4) */
+        const val HEADER_ROOM = 12
     }
 }

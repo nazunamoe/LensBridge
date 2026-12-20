@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <memory>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +37,20 @@ constexpr int64_t kSwitchStallMs = 20000; // 시작·렌즈 전환 중: 카메�
 constexpr int64_t kVideoStallMs = 8000;   // 평소: 이만큼 영상이 없으면 다시 연결
 constexpr int64_t kPongTimeoutMs = 8000;  // ping은 2초마다. 응답이 이만큼 없으면 폰 앱이 멈춘 것으로 본다
 constexpr int64_t kMaxLagNs = 500000000;  // 받은 영상이 0.5초 넘게 밀리면 다음 키프레임까지 버린다
+
+/**
+ * 폰이 보낸 글(로그·알림·오류)을 OBS 로그·상태 줄에 넣기 전에 다듬는다. 줄바꿈·제어 문자를 넣으면
+ * 로그에 가짜 줄을 끼워 넣을 수 있고, 너무 길면 로그가 불어난다.
+ */
+std::string printable(const char *text, size_t max_len = 1000)
+{
+	std::string out;
+	for (const char *p = text ? text : ""; *p && out.size() < max_len; p++) {
+		const unsigned char c = static_cast<unsigned char>(*p);
+		out.push_back(c < 0x20 || c == 0x7f ? ' ' : char(c));
+	}
+	return out;
+}
 
 /**
  * adb 경로 결정: 사용자가 지정했으면 그대로, 비어 있으면 플러그인에 동봉한 adb
@@ -74,6 +89,13 @@ struct Settings {
 	bool ois_with_eis = true;
 	bool hdr = false;
 	bool hw_decode = true;
+
+	/** 연결(기기·포트·코덱·디코딩 방식)이 같으면 나머지는 다시 연결하지 않고 폰에서 바로 바꿀 수 있다. */
+	bool same_connection(const Settings &o) const
+	{
+		return adb_path == o.adb_path && serial == o.serial && port == o.port && codec == o.codec &&
+		       hw_decode == o.hw_decode;
+	}
 
 	bool same_stream(const Settings &o) const
 	{
@@ -173,6 +195,28 @@ public:
 			settings_ = s;
 		}
 		const bool lens_changed = s.camera_id != old.camera_id || s.physical_id != old.physical_id;
+		if (!s.same_stream(old) && s.same_connection(old) && streaming_ && live_reconfig_) {
+			// 해상도·FPS·비트레이트·안정화·HDR: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
+			ObsData cmd(obs_data_create());
+			obs_data_set_string(cmd.d, "type", "reconfigure");
+			obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
+			obs_data_set_string(cmd.d, "physicalCameraId", s.physical_id.c_str());
+			obs_data_set_double(cmd.d, "zoom", s.zoom);
+			obs_data_set_int(cmd.d, "width", s.width);
+			obs_data_set_int(cmd.d, "height", s.height);
+			obs_data_set_int(cmd.d, "fps", s.fps);
+			obs_data_set_string(cmd.d, "codec", s.codec.c_str());
+			obs_data_set_int(cmd.d, "bitrateKbps", s.bitrate_kbps);
+			obs_data_set_string(cmd.d, "stabilization", s.stabilization.c_str());
+			obs_data_set_bool(cmd.d, "oisWithEis", s.ois_with_eis);
+			obs_data_set_bool(cmd.d, "hdr", s.hdr);
+			switch_until_ms_ = now_ms() + kSwitchStallMs;
+			if (send_control(obs_data_get_json(cmd.d))) {
+				LB_LOG(LOG_INFO, "설정 바로 적용 (재연결 없음): %dx%d@%d, %d kbps, 안정화 %s", s.width, s.height,
+				       s.fps, s.bitrate_kbps, s.stabilization.c_str());
+				return;
+			}
+		}
 		if (s.same_stream(old)) {
 			if (!lens_changed && s.zoom == old.zoom)
 				return;
@@ -253,6 +297,24 @@ private:
 	bool run_session(const Settings &s, uint64_t gen);
 	bool connect_control(Adb &adb, const Settings &s, const std::string &serial, uint64_t gen);
 	void control_main(uint64_t gen);
+	void control_loop(uint64_t gen);
+	/** run_session 도중 예외가 났을 때 소켓·스레드·디코더를 정리한다. */
+	void cleanup_after_exception()
+	{
+		streaming_ = false;
+		control_.shutdown();
+		video_.shutdown();
+		if (control_thread_.joinable())
+			control_thread_.join();
+		control_reader_.reset();
+		{
+			std::lock_guard<std::mutex> lock(control_send_mutex_);
+			control_.close();
+		}
+		video_.close();
+		decoder_.close();
+		set_status(T("Status.Disconnected"));
+	}
 	void handle_control(const std::string &line);
 	bool send_control(const std::string &json);
 	void output_frame(const AVFrame *frame, int64_t pts_us);
@@ -267,8 +329,15 @@ private:
 	std::string status_ = "starting";
 	std::string lens_;
 	std::string caps_json_;
+	// 속성 창의 기기 목록. UI 스레드에서 adb를 부르면 adb 서버가 뜨는 동안(수 초) OBS가 멈추므로
+	// worker가 연결을 시도할 때마다 받아 둔 목록을 쓴다 (mutex_).
+	std::vector<AdbDevice> devices_cache_;
 	std::atomic<bool> streaming_{false};
 	std::atomic<bool> live_lens_{false};
+	std::atomic<bool> live_reconfig_{false}; // 폰 앱이 reconfigure를 지원 (capabilities.liveReconfig)
+	// 다시 연결할 때 건너뛸 확인 (worker 스레드만 쓴다)
+	std::string adb_checked_path_;
+	std::string app_checked_serial_;
 	std::atomic<bool> ae_af_locked_{false};
 	std::atomic<uint64_t> generation_{0};
 	std::atomic<bool> stopping_{false};
@@ -310,7 +379,17 @@ void LensBridgeSource::worker_main()
 			std::lock_guard<std::mutex> lock(mutex_);
 			s = settings_;
 		}
-		const bool settings_changed = run_session(s, gen);
+		// 이 스레드에서 예외가 새면 OBS 전체가 종료된다. 세션 하나만 실패로 보고 다시 시도한다.
+		bool settings_changed = false;
+		try {
+			settings_changed = run_session(s, gen);
+		} catch (const std::exception &e) {
+			LB_LOG(LOG_ERROR, "세션 오류 (다시 시도): %s", e.what());
+			cleanup_after_exception();
+		} catch (...) {
+			LB_LOG(LOG_ERROR, "세션 오류 (다시 시도)");
+			cleanup_after_exception();
+		}
 		if (stopping_)
 			break;
 		if (!settings_changed)
@@ -326,14 +405,27 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		end_reason_.clear(); // 지난 세션·시작 때 남은 이유가 이번 세션에 찍히지 않게
 	}
 	Adb adb(s.adb_path);
-	const std::string ver = adb.version();
-	if (ver.empty()) {
+	// adb 실행 확인·앱 설치 확인은 처음 한 번만 (다시 연결할 때 0.5초 안팎을 아낀다). 실패하면 다음에 다시 확인한다.
+	if (adb_checked_path_ != s.adb_path && adb.version().empty()) {
 		set_status(T("Status.NoAdb"));
 		LB_LOG(LOG_WARNING, "adb 실행 실패 (%s). platform-tools 경로를 지정하세요.", s.adb_path.c_str());
 		return false;
 	}
+	adb_checked_path_ = s.adb_path;
 
 	const auto devices = adb.devices();
+	{
+		bool changed;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			changed = devices_cache_.size() != devices.size();
+			for (size_t i = 0; !changed && i < devices.size(); i++)
+				changed = devices_cache_[i].serial != devices[i].serial || devices_cache_[i].state != devices[i].state;
+			devices_cache_ = devices;
+		}
+		if (changed)
+			obs_source_update_properties(source_); // 열려 있는 속성 창의 기기 목록을 갱신
+	}
 	const AdbDevice *dev = nullptr;
 	for (const auto &d : devices) {
 		if (d.state != "device")
@@ -344,6 +436,8 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		}
 	}
 	if (!dev) {
+		adb_checked_path_.clear(); // adb 서버가 죽었을 수도 있다
+		app_checked_serial_.clear();
 		bool unauthorized = false;
 		for (const auto &d : devices)
 			unauthorized |= d.state == "unauthorized";
@@ -352,19 +446,25 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	}
 	const std::string serial = dev->serial;
 
-	if (!adb.is_app_installed(serial)) {
+	if (app_checked_serial_ != serial && !adb.is_app_installed(serial)) {
 		set_status(T("Status.NoApp"));
 		LB_LOG(LOG_WARNING, "%s 에 %s 앱이 없습니다", serial.c_str(), kAndroidPackage);
 		return false;
 	}
+	app_checked_serial_ = serial;
 	if (!adb.forward(serial, uint16_t(s.port))) {
+		app_checked_serial_.clear();
+		adb_checked_path_.clear();
 		set_status(T("Status.ForwardFailed"));
 		LB_LOG(LOG_WARNING, "adb forward 실패: %s", adb.last_output().c_str());
 		return false;
 	}
 
 	bool ended_by_settings = false;
-	if (connect_control(adb, s, serial, gen)) {
+	const bool connected = connect_control(adb, s, serial, gen);
+	if (!connected)
+		app_checked_serial_.clear(); // 앱이 지워졌을 수도 있으니 다음에는 다시 확인
+	if (connected) {
 		// start 요청
 		ObsData start(obs_data_create());
 		obs_data_set_string(start.d, "type", "start");
@@ -387,6 +487,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		control_thread_ = std::thread(&LensBridgeSource::control_main, this, gen);
 
 		const bool hevc = s.codec != "h264";
+		video_.set_recv_buffer(8 << 20); // 4K·고비트레이트 키프레임이 몰려도 폰 쪽 쓰기가 막히지 않게
 		if (video_.connect("127.0.0.1", uint16_t(s.port), 2000) && video_.send_all(&kChannelVideo, 1) &&
 		    decoder_.open(hevc, s.hw_decode)) {
 			// 1초마다 깨어나 멈춤 여부를 본다 (시작·렌즈 전환 중에는 더 오래 기다린다)
@@ -561,6 +662,7 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 					continue;
 
 				live_lens_ = obs_data_get_bool(msg.d, "liveLens");
+				live_reconfig_ = obs_data_get_bool(msg.d, "liveReconfig");
 				bool refresh;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
@@ -619,6 +721,19 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 
 void LensBridgeSource::control_main(uint64_t gen)
 {
+	try {
+		control_loop(gen);
+	} catch (const std::exception &e) {
+		LB_LOG(LOG_ERROR, "control 처리 오류: %s", e.what());
+		set_end_reason("control 처리 오류");
+	} catch (...) {
+		set_end_reason("control 처리 오류");
+	}
+	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
+}
+
+void LensBridgeSource::control_loop(uint64_t gen)
+{
 	auto last_ping = std::chrono::steady_clock::now();
 	std::string line;
 	while (!stopping_ && generation_.load() == gen) {
@@ -647,7 +762,6 @@ void LensBridgeSource::control_main(uint64_t gen)
 			break;
 		}
 	}
-	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
 }
 
 void LensBridgeSource::handle_control(const std::string &line)
@@ -692,8 +806,9 @@ void LensBridgeSource::handle_control(const std::string &line)
 	} else if (type == "notice") {
 		// 폰이 스스로 복구 중일 수 있다 (멈춤 감지 → 카메라·인코더 재시작). 그동안은 영상이 끊겨도 기다린다.
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
-		LB_LOG(LOG_INFO, "폰 알림: %s", obs_data_get_string(msg.d, "message"));
-		set_status(obs_data_get_string(msg.d, "message"));
+		const std::string message = printable(obs_data_get_string(msg.d, "message"), 300);
+		LB_LOG(LOG_INFO, "폰 알림: %s", message.c_str());
+		set_status(message);
 	} else if (type == "status" && streaming_) {
 		std::string lens;
 		{
@@ -720,8 +835,9 @@ void LensBridgeSource::handle_control(const std::string &line)
 		if (rtt_us > 50000)
 			LB_LOG(LOG_DEBUG, "control 왕복 %lld ms", rtt_us / 1000);
 	} else if (type == "error") {
-		LB_LOG(LOG_WARNING, "폰 오류: %s", obs_data_get_string(msg.d, "message"));
-		set_status(std::string(T("Status.PhoneError")) + ": " + obs_data_get_string(msg.d, "message"));
+		const std::string message = printable(obs_data_get_string(msg.d, "message"), 300);
+		LB_LOG(LOG_WARNING, "폰 오류: %s", message.c_str());
+		set_status(std::string(T("Status.PhoneError")) + ": " + message);
 	}
 }
 
@@ -735,7 +851,7 @@ void LensBridgeSource::log_phone_line(int64_t epoch, int64_t seq, const char *li
 	if (seq <= log_seq_)
 		return;
 	log_seq_ = seq;
-	LB_LOG(LOG_INFO, "[폰] %s", line);
+	LB_LOG(LOG_INFO, "[폰] %s", printable(line).c_str());
 }
 
 bool LensBridgeSource::send_control(const std::string &json)
@@ -830,11 +946,13 @@ obs_properties_t *LensBridgeSource::properties()
 {
 	Settings s;
 	std::string status, caps;
+	std::vector<AdbDevice> devices;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		s = settings_;
 		status = status_;
 		caps = caps_json_;
+		devices = devices_cache_;
 	}
 
 	obs_properties_t *props = obs_properties_create();
@@ -846,7 +964,7 @@ obs_properties_t *LensBridgeSource::properties()
 						      OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(dev, T("Device.Auto"), "");
 	bool found_device = s.serial.empty();
-	for (const auto &d : Adb(s.adb_path).devices()) {
+	for (const auto &d : devices) {
 		found_device |= s.serial == d.serial;
 		const std::string label = d.serial + (d.model.empty() ? "" : " (" + d.model + ")") +
 					  (d.state == "device" ? "" : " [" + d.state + "]");

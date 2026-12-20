@@ -45,6 +45,8 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"stop"}
 {"type":"requestKeyframe"}
 {"type":"setBitrate","bitrateKbps":20000}
+{"type":"reconfigure","cameraId":"0","physicalCameraId":"","zoom":1.0,"width":3840,"height":2160,"fps":30,
+ "codec":"h264","bitrateKbps":50000,"stabilization":"video","oisWithEis":true,"hdr":false}
 {"type":"setZoom","zoom":0.6}
 {"type":"ping","t":123456789}
 {"type":"getLogs","epoch":1734650000000,"after":42}
@@ -86,6 +88,10 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 `lock` 이면 초점을 그 자리에 두고 노출이 자리 잡으면 고정한다(AE_LOCK). `setAeAfLock` 은 지금 상태 그대로 고정·해제,
 `resetFocus` 는 화면 전체 자동으로 되돌린다. 폰은 바뀔 때마다 `focus` 로 알린다(x·y가 없으면 자동).
 렌즈를 바꾸거나 카메라를 다시 열어도 지점·고정을 이어 간다 (고정은 새 렌즈의 노출이 자리 잡은 뒤).
+
+재구성: `capabilities.liveReconfig` 가 true면 PC는 해상도·FPS·비트레이트·안정화·HDR이 바뀔 때 다시 연결하지 않고
+`reconfigure` 를 보낸다. 폰은 비트레이트만 바뀌었으면 바로 적용하고, 나머지는 연결을 유지한 채 인코더·카메라만 새로 만든다
+(새 SPS/PPS → 키프레임 순서로 보내고, 첫 프레임이 나오면 `started` 를 다시 보낸다). 코덱을 바꾸려면 다시 연결한다.
 
 진단 로그: 폰 앱은 최근 로그 300줄을 메모리에 둔다. `epoch` 는 앱 프로세스가 시작된 시각(ms)으로,
 바뀌면 줄 번호(`seq`)가 1부터 다시 시작한다. PC는 연결할 때 지난번에 받은 `epoch`·`seq` 를 `getLogs` 로
@@ -150,3 +156,17 @@ PC는 `ping` 에 자기 시간 `t` 를 넣어 보내고, 폰은 같은 `t` 와 �
 빈 물리 ID는 자동 렌즈로 복귀한다. 카메라 전환 중에는 프레임이 잠시 멈출 수 있다.
 첫 캡처 결과에서 실제 렌즈를 확인해 lens 및 started 메시지를 보낸다.
 고정 실패 시 notice와 함께 자동 모드로 돌아가며, 전환 실패 시 마지막 정상 설정으로 한 번 복구를 시도한다.
+
+## 보안
+
+- **폰 쪽 접속 제한**: `localabstract:lensbridge` 는 이름만 알면 폰의 다른 앱도 접속할 수 있는 소켓이다.
+  앱은 접속한 쪽의 uid를 확인해 adbd(shell, 2000)·root(0)·앱 자신만 받는다. 다른 앱은 카메라 영상을 받거나
+  control 메시지를 보낼 수 없다.
+- **입력 검사**: 폰은 PC가 보낸 값을 그대로 쓰지 않는다. control 한 줄은 64 KB까지, 카메라 ID는 `[A-Za-z0-9_.-]{1,32}`,
+  해상도 64–8192(짝수), FPS 1–240, 비트레이트 500–200000 kbps, 코덱은 h264/hevc, 줌·초점 좌표는 유한한 값만 받는다.
+  PC는 영상 패킷 32 MB, control 한 줄 1 MB까지 받고, 폰이 보낸 로그·알림은 제어 문자를 지우고 길이를 잘라 기록한다.
+- **PC 쪽**: `adb forward` 는 127.0.0.1에만 열린다. 같은 PC에서 도는 다른 프로그램은 그 포트에 접속할 수 있으므로
+  PC 자체는 믿을 수 있다고 가정한다.
+- **서명**: 디버그 APK는 저장소에 공개된 디버그 키로 서명한다 (개발용, 지우지 않고 업데이트하려고 고정).
+  배포용 APK는 저장소 시크릿에만 있는 키로 서명하고 디버깅을 끈다 (`.github/workflows/android.yml`).
+  디버그 키로 서명한 앱 위에 배포용 앱을 설치하려면 한 번 지우고 설치해야 한다.

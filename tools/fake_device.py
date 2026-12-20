@@ -19,7 +19,7 @@ FLAG_KEYFRAME = 1 << 62
 HEADER = struct.Struct(">QI")
 
 CAPS = {
-    "type": "capabilities", "protocol": 1, "liveLens": True,
+    "type": "capabilities", "protocol": 1, "liveLens": True, "liveReconfig": True,
     "device": {"manufacturer": "Fake", "model": "LensBridge-Sim", "sdk": 35, "release": "15"},
     "app": {"versionName": "0.1.0-fake", "versionCode": 1, "logEpoch": 0},
     "cameras": [
@@ -120,6 +120,13 @@ class Device:
                     self.fixed = msg.get("physicalCameraId")
                     self.send_lens(float(msg.get("zoom") or 1.0))
                     self.streaming.set()
+                elif t == "reconfigure" and self.config:
+                    self.config.update(msg)
+                    applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "stabilization")}
+                    self.log(f"설정 바로 적용: {applied}")
+                    self.send_control({"type": "started", "applied": applied})
+                    self.fixed = msg.get("physicalCameraId") or None
+                    self.send_lens(float(msg.get("zoom") or 1.0))
                 elif t == "setLens" and self.config:
                     self.log(f"렌즈 변경 요청: {msg.get('cameraId')}/{msg.get('physicalCameraId') or ''}")
                     self.config.update(msg)

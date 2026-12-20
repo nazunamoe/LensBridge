@@ -68,21 +68,27 @@ data class StreamConfig(
         .put("physicalCameraId", physicalCameraId ?: JSONObject.NULL)
 
     companion object {
+        /** 카메라 ID는 짧은 숫자·영문이다. 그 밖의 값은 받지 않는다 (로그·카메라 API에 그대로 넘기므로). */
+        private val CAMERA_ID = Regex("[A-Za-z0-9_.-]{1,32}")
+        private val CODECS = setOf("h264", "avc", "hevc", "h265")
+
+        /** PC가 보낸 값을 그대로 믿지 않고 범위를 맞춘다 (잘못된 값으로 인코더·카메라가 죽지 않게). */
         fun fromJson(o: JSONObject): StreamConfig {
             val d = StreamConfig()
             return StreamConfig(
-                cameraId = o.optString("cameraId", d.cameraId),
-                width = o.optInt("width", d.width),
-                height = o.optInt("height", d.height),
+                cameraId = o.optString("cameraId", d.cameraId).takeIf { CAMERA_ID.matches(it) } ?: d.cameraId,
+                // 인코더는 짝수 크기만 받는 경우가 많다
+                width = (o.optInt("width", d.width).coerceIn(64, 8192)) and 1.inv(),
+                height = (o.optInt("height", d.height).coerceIn(64, 8192)) and 1.inv(),
                 fps = o.optInt("fps", d.fps).coerceIn(1, 240),
-                codec = o.optString("codec", d.codec),
+                codec = o.optString("codec", d.codec).lowercase().takeIf { it in CODECS } ?: d.codec,
                 bitrateKbps = o.optInt("bitrateKbps", d.bitrateKbps).coerceIn(500, 200_000),
                 stabilization = StabilizationMode.fromWire(o.optString("stabilization", d.stabilization.wire)),
                 oisWithEis = o.optBoolean("oisWithEis", d.oisWithEis),
                 hdr = o.optBoolean("hdr", d.hdr),
-                zoom = o.optDouble("zoom", 1.0).toFloat().coerceIn(0.1f, 100f),
+                zoom = o.optDouble("zoom", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.1f, 100f) ?: 1f,
                 physicalCameraId = o.optString("physicalCameraId", "")
-                    .takeIf { it.isNotEmpty() && it != "null" },
+                    .takeIf { it.isNotEmpty() && it != "null" && CAMERA_ID.matches(it) },
             )
         }
     }

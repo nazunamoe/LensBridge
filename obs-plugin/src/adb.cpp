@@ -7,11 +7,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
-#include <cstdio>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace lensbridge {
+
+/** adb 명령 하나의 최대 시간. 넘으면 프로세스를 끝낸다 (OBS 스레드가 막히지 않게). */
+constexpr int kRunTimeoutMs = 15000;
 
 std::vector<AdbDevice> parse_adb_devices(const std::string &output)
 {
@@ -142,15 +150,43 @@ int Adb::run(const std::vector<std::string> &args, std::string *out)
 		return -1;
 	}
 
+	// 출력을 읽되 시간 제한을 둔다. adb가 멈추거나(기기 응답 없음), adb가 띄운 서버가 파이프를 물려받아
+	// EOF가 오지 않아도 OBS 스레드가 영원히 막히지 않게 한다.
+	const ULONGLONG deadline = GetTickCount64() + kRunTimeoutMs;
 	char buf[4096];
-	DWORD n = 0;
-	while (ReadFile(read_end, buf, sizeof(buf), &n, nullptr) && n > 0)
-		last_output_.append(buf, n);
+	bool timed_out = false;
+	auto drain = [&] {
+		DWORD avail = 0;
+		while (PeekNamedPipe(read_end, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+			DWORD n = 0;
+			if (!ReadFile(read_end, buf, avail < sizeof(buf) ? avail : DWORD(sizeof(buf)), &n, nullptr) || n == 0)
+				return false;
+			last_output_.append(buf, n);
+		}
+		return PeekNamedPipe(read_end, nullptr, 0, nullptr, &avail, nullptr) != 0; // false = 쓰는 쪽이 모두 닫힘
+	};
+	for (;;) {
+		if (!drain())
+			break;
+		if (WaitForSingleObject(pi.hProcess, 10) == WAIT_OBJECT_0) {
+			drain(); // 끝났다. 남은 출력만 읽는다
+			break;
+		}
+		if (GetTickCount64() > deadline) {
+			TerminateProcess(pi.hProcess, 1);
+			timed_out = true;
+			break;
+		}
+	}
 	CloseHandle(read_end);
 
-	WaitForSingleObject(pi.hProcess, 15000);
+	WaitForSingleObject(pi.hProcess, 1000);
 	DWORD code = 1;
 	GetExitCodeProcess(pi.hProcess, &code);
+	if (timed_out) {
+		last_output_ += "\n(adb 응답 시간 초과)";
+		code = DWORD(-1);
+	}
 	CloseHandle(pi.hProcess);
 	CloseHandle(pi.hThread);
 	if (out)
@@ -160,39 +196,74 @@ int Adb::run(const std::vector<std::string> &args, std::string *out)
 
 #else
 
-static std::string shell_quote(const std::string &s)
-{
-	std::string q = "'";
-	for (char c : s) {
-		if (c == '\'')
-			q += "'\\''";
-		else
-			q += c;
-	}
-	q += "'";
-	return q;
-}
-
 int Adb::run(const std::vector<std::string> &args, std::string *out)
 {
 	last_output_.clear();
-	std::string cmd = shell_quote(path_);
-	for (const auto &a : args)
-		cmd += " " + shell_quote(a);
-	cmd += " 2>&1";
-
-	FILE *pipe = popen(cmd.c_str(), "r");
-	if (!pipe)
+	int fds[2];
+	if (pipe(fds) != 0)
 		return -1;
+	std::vector<std::string> argv_s;
+	argv_s.push_back(path_);
+	argv_s.insert(argv_s.end(), args.begin(), args.end());
+	std::vector<char *> argv;
+	for (auto &a : argv_s)
+		argv.push_back(a.data());
+	argv.push_back(nullptr);
+
+	// 셸을 거치지 않고 바로 실행한다 (인자 따옴표 문제·셸 해석이 없다)
+	const pid_t pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		dup2(fds[1], STDOUT_FILENO);
+		dup2(fds[1], STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execvp(argv[0], argv.data());
+		_exit(127);
+	}
+	close(fds[1]);
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+
+	// 출력을 읽되 시간 제한을 둔다 (adb가 멈추거나, adb가 띄운 서버가 파이프를 물려받아 EOF가 안 와도)
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRunTimeoutMs);
 	char buf[4096];
-	size_t n;
-	while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0)
-		last_output_.append(buf, n);
-	const int status = pclose(pipe);
+	int status = 0;
+	bool exited = false, timed_out = false;
+	for (;;) {
+		pollfd p{fds[0], POLLIN, 0};
+		if (poll(&p, 1, 10) > 0) {
+			const ssize_t n = read(fds[0], buf, sizeof(buf));
+			if (n > 0) {
+				last_output_.append(buf, size_t(n));
+				continue;
+			}
+			if (n == 0 && exited)
+				break;
+		}
+		if (exited)
+			break; // 끝났고 지금 읽을 것이 없다
+		if (waitpid(pid, &status, WNOHANG) == pid) {
+			exited = true;
+			continue; // 남은 출력만 마저 읽는다
+		}
+		if (std::chrono::steady_clock::now() > deadline) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &status, 0);
+			timed_out = true;
+			break;
+		}
+	}
+	close(fds[0]);
 	if (out)
 		*out = last_output_;
-	if (status == -1)
+	if (timed_out) {
+		last_output_ += "\n(adb 응답 시간 초과)";
 		return -1;
+	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 

@@ -164,6 +164,8 @@ class StreamSession(
     }
 
     private fun connectVideo(socket: LocalSocket) {
+        // 큰 키프레임을 한 번에 넘길 수 있게 (adb 쪽이 잠깐 느려도 전송 스레드가 덜 막힌다)
+        runCatching { socket.sendBufferSize = 4 shl 20 }
         videoSender.attach(socket, encoder?.configData?.let { packet(0, Protocol.FLAG_CONFIG, it) })
         encoder?.requestKeyframe()
     }
@@ -194,6 +196,7 @@ class StreamSession(
                 )
                 logsRequested = true
             }
+            "reconfigure" -> reconfigure(StreamConfig.fromJson(msg))
             "setZoom" -> changeZoom(msg.optDouble("zoom").toFloat())
             "setFocus" -> changeFocus(
                 PointF(msg.optDouble("x", 0.5).toFloat(), msg.optDouble("y", 0.5).toFloat()),
@@ -291,6 +294,33 @@ class StreamSession(
         }
     }
 
+    /**
+     * PC가 해상도·FPS·비트레이트·안정화·HDR(·렌즈)을 바꿨다. 연결은 그대로 두고 비트레이트만이면 바로,
+     * 나머지는 인코더와 카메라만 새로 만든다 (재연결보다 훨씬 빠르고 OBS 소스도 끊기지 않는다).
+     */
+    private fun reconfigure(req: StreamConfig) {
+        val cfg = current ?: return
+        if (req.codec != cfg.codec) {
+            send(JSONObject().put("type", "error").put("message", "코덱은 다시 연결해야 바꿀 수 있습니다"))
+            return
+        }
+        userBitrateKbps = req.bitrateKbps
+        val applied = (req.bitrateKbps * thermalFactor).roundToInt().coerceAtLeast(500)
+        val next = cfg.copy(
+            width = req.width, height = req.height, fps = req.fps, stabilization = req.stabilization,
+            oisWithEis = req.oisWithEis, hdr = req.hdr, cameraId = req.cameraId,
+            physicalCameraId = req.physicalCameraId, zoom = req.zoom, bitrateKbps = applied,
+        )
+        if (next.copy(bitrateKbps = 0) == cfg.copy(bitrateKbps = 0)) {
+            changeBitrate(req.bitrateKbps)
+            return
+        }
+        DiagLog.i(TAG, "설정 바로 적용 (재연결 없음): ${next.width}x${next.height}@${next.fps}, " +
+            "${next.bitrateKbps} kbps, 안정화 ${next.stabilization.wire}, HDR ${next.hdr}")
+        recovering = false
+        replaceEncoder(next)
+    }
+
     // Keep the control/video sockets and codec. New parameter sets precede the first keyframe.
     private fun replaceEncoder(config: StreamConfig) {
         changingFormat = true
@@ -345,6 +375,7 @@ class StreamSession(
 
     private fun changeFocus(point: PointF?, lock: Boolean) {
         if (current == null) return
+        if (point != null && (!point.x.isFinite() || !point.y.isFinite())) return // PC가 보낸 값 검사
         focusPoint = point
         aeAfLocked = lock
         camera?.setFocus(point, lock)
@@ -571,13 +602,21 @@ class StreamSession(
 
     // ---------------------------------------------------------------- 인코더·카메라 콜백
 
-    override fun onPacket(ptsUs: Long, flags: Long, data: ByteArray) {
+    override fun onPacket(ptsUs: Long, flags: Long, framed: ByteArray) {
         lastPacketMs = SystemClock.elapsedRealtime()
+        // 비워 둔 앞 12바이트에 헤더를 써서 복사 없이 보낸다
+        ByteBuffer.wrap(framed, 0, VideoEncoder.HEADER_ROOM)
+            .putLong((ptsUs and Protocol.PTS_MASK) or flags)
+            .putInt(framed.size - VideoEncoder.HEADER_ROOM)
         videoSender.offer(
-            packet(ptsUs, flags, data),
+            framed,
             key = flags and Protocol.FLAG_KEYFRAME != 0L,
             keep = flags and Protocol.FLAG_CONFIG != 0L,
         )
+    }
+
+    override fun onEncoderError(message: String) {
+        handler.post { if (!closed && encoder != null && !changingFormat) recoverStalled("인코더 오류: $message") }
     }
 
     /** 12바이트 헤더(pts|flags, 크기) + 본문을 한 덩어리로 (전송 스레드가 한 번에 쓴다). */
