@@ -16,6 +16,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.view.Surface
@@ -44,7 +45,14 @@ class CameraController(
         fun onLensChanged(info: JSONObject)
         fun onCameraNotice(message: String)
         fun onCameraError(message: String)
+
+        /** 미리보기와 함께 출력하는 세션이 몇 프레임 뒤 멈췄다 (일부 기기의 물리 렌즈 고정에서 발생). */
+        fun onPreviewStall() {}
     }
+
+    /** 마지막 캡처 결과 시각. 미리보기 동시 출력 세션이 멈췄는지 보는 데 쓴다. */
+    @Volatile
+    private var lastResultMs = 0L
 
     private var preview = initialPreview
     @Volatile
@@ -192,7 +200,9 @@ class CameraController(
                     fixedPhysicalId = physicalId
                     try {
                         if (physicalId == null) applyZoom(builder, requestedZoom)
+                        lastResultMs = SystemClock.elapsedRealtime()
                         s.setRepeatingRequest(builder.build(), captureCallback, handler)
+                        if (view != null) watchStall(s, lastResultMs)
                     } catch (e: Exception) {
                         session = null
                         requestBuilder = null
@@ -208,6 +218,25 @@ class CameraController(
         )
         sessionConfig.sessionParameters = builder.build()
         camera.createCaptureSession(sessionConfig)
+    }
+
+    /**
+     * 일부 기기(vivo/MediaTek에서 확인)는 물리 렌즈를 고정하고 미리보기와 인코더에 함께 출력하면
+     * 인코더가 입력을 받지 않아 버퍼 수만큼(24프레임) 찍고 카메라가 멈춘다. 시작 뒤 잠깐 동안
+     * 캡처 결과가 끊기는지 보고, 끊기면 알린다 (세션 쪽에서 미리보기 없이 다시 시작한다).
+     */
+    private fun watchStall(s: CameraCaptureSession, startedMs: Long) {
+        handler.postDelayed({
+            if (closed || session !== s) return@postDelayed
+            val now = SystemClock.elapsedRealtime()
+            when {
+                now - lastResultMs > STALL_MS -> {
+                    Log.w(TAG, "미리보기 동시 출력 중 멈춤 감지 (${now - lastResultMs}ms 동안 프레임 없음)")
+                    listener.onPreviewStall()
+                }
+                now - startedMs < STALL_WATCH_MS -> watchStall(s, startedMs)
+            }
+        }, STALL_CHECK_MS)
     }
 
     private fun retryWithoutPhysical(
@@ -275,6 +304,7 @@ class CameraController(
             result: TotalCaptureResult,
         ) {
             if (closed || session !== this@CameraController.session) return
+            lastResultMs = SystemClock.elapsedRealtime()
             val ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) ?: -1
             val vs = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: -1
             if (ois != lastOis || vs != lastVs) {
@@ -358,6 +388,9 @@ class CameraController(
 
     companion object {
         private const val TAG = "LB.Camera"
+        private const val STALL_CHECK_MS = 1000L // 확인 간격 (첫 확인은 시작 1초 뒤)
+        private const val STALL_MS = 1500L // 이만큼 프레임이 없으면 멈춘 것으로 본다
+        private const val STALL_WATCH_MS = 10_000L // 시작 뒤 이 시간 동안만 지켜본다
 
         /**
          * 요청(cameraId, physicalId)을 실제로 열 대상으로 바꾼다.

@@ -67,6 +67,10 @@ class StreamSession(
     private var current: StreamConfig? = null
     private var thermalThrottled = false
 
+    /** 미리보기와 함께 출력하면 멈추는 렌즈("카메라ID/물리ID"). 이 렌즈에서는 미리보기 없이 송출한다. */
+    private val previewStalls = mutableSetOf<String>()
+    private fun lensKey(config: StreamConfig) = config.cameraId + "/" + (config.physicalCameraId ?: "")
+
     // ---------------------------------------------------------------- 채널 연결
 
     // 이전 연결의 늦은 종료 콜백이 새 세션을 정리하지 않도록 연결을 구분한다.
@@ -304,10 +308,12 @@ class StreamSession(
             val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
             val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+            val noPreview = lensKey(config) in previewStalls
             lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
-                max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f,
+                message = if (noPreview) PREVIEW_OFF_MESSAGE else "")
             val camEvents = CameraEvents()
-            val cam = CameraController(context, camEvents, cameraHandler, preview)
+            val cam = CameraController(context, camEvents, cameraHandler, preview.takeUnless { noPreview })
             camEvents.owner = cam
             camera = cam
             pending = config.copy(stabilization = stab.effective).toJson()
@@ -343,6 +349,7 @@ class StreamSession(
         override fun onLensChanged(info: JSONObject) = onSession { this@StreamSession.onLensChanged(info) }
         override fun onCameraNotice(message: String) = onSession { this@StreamSession.onCameraNotice(message) }
         override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
+        override fun onPreviewStall() = onSession { this@StreamSession.onPreviewStall() }
         override fun onFrameMeta(meta: JSONObject) {
             if (camera === owner) this@StreamSession.onFrameMeta(meta) // metaLock으로 보호됨
         }
@@ -454,6 +461,14 @@ class StreamSession(
         send(info.put("cameraId", state.id))
     }
 
+    /** 멈춘 인코더는 입력 버퍼를 돌려주지 않으므로 인코더째 새로 만들고, 이 렌즈는 미리보기 없이 연다. */
+    private fun onPreviewStall() {
+        val cfg = current ?: return
+        if (!previewStalls.add(lensKey(cfg))) return
+        send(JSONObject().put("type", "notice").put("message", PREVIEW_OFF_MESSAGE))
+        replaceEncoder(cfg)
+    }
+
     override fun onCameraNotice(message: String) {
         lens.value = lens.value.copy(message = message)
         Log.i(TAG, message)
@@ -516,5 +531,6 @@ class StreamSession(
     companion object {
         private const val TAG = "LB.Session"
         private const val FIRST_FRAME_TIMEOUT_MS = 10_000L
+        private const val PREVIEW_OFF_MESSAGE = "이 렌즈는 미리보기와 함께 쓰면 영상이 멈춰서 폰 미리보기를 끄고 송출합니다"
     }
 }
