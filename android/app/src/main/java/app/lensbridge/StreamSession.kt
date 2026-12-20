@@ -210,7 +210,9 @@ class StreamSession(
         handler.post {
             if (closed || preview === surface) return@post
             preview = surface
-            current?.let { openCamera(it) }
+            // 미리보기가 바뀔 때는 카메라를 닫았다 다시 연다. 열린 채 세션만 바꾸면 Galaxy(S25 Edge)에서
+            // 미리보기를 뗀 뒤 인코더로 빈 화면(초록 노이즈)이 나갔다.
+            current?.let { openCamera(it, reopen = true) }
         }
     }
 
@@ -219,7 +221,7 @@ class StreamSession(
         handler.post {
             if (closed || preview !== surface) return@post
             preview = null
-            current?.let { openCamera(it) }
+            current?.let { openCamera(it, reopen = true) } // setPreview와 같은 이유로 다시 연다
         }
     }
 
@@ -337,7 +339,7 @@ class StreamSession(
 
     /**
      * @param reopen true면 지금 카메라를 쓰지 않고 닫았다 다시 연다 (복구할 때).
-     * 같은 카메라 안에서 렌즈·미리보기만 바뀌면 카메라를 연 채로 세션만 새로 만든다.
+     * 같은 카메라 안에서 렌즈만 바뀌면 카메라를 연 채로 세션만 새로 만든다 (미리보기가 바뀔 때는 reopen).
      * 카메라를 닫고 여는 것은 몇 초씩 걸리고 기기에 따라 멈추기도 해서 가능하면 피한다.
      */
     private fun openCamera(requested: StreamConfig, reopen: Boolean = false) {
