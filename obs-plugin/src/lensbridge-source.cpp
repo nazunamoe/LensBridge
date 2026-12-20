@@ -1,0 +1,670 @@
+// LensBridge OBS 소스: adb로 폰 앱에 연결해 HEVC/H.264 스트림을 받아 디코딩하고 비동기 비디오로 내보낸다.
+#include "adb.hpp"
+#include "decoder.hpp"
+#include "net.hpp"
+#include "protocol.hpp"
+
+#include <obs-module.h>
+#include <media-io/video-io.h>
+#include <util/platform.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" {
+#include <libavutil/pixfmt.h>
+}
+
+#define LB_LOG(level, fmt, ...) blog(level, "[LensBridge] " fmt, ##__VA_ARGS__)
+#define T(key) obs_module_text(key)
+
+using namespace lensbridge;
+
+namespace {
+
+struct Settings {
+	std::string adb_path = "adb";
+	std::string serial; // 비면 첫 번째 기기
+	int port = kDefaultPort;
+	std::string camera_id = "0";
+	int width = 1920;
+	int height = 1080;
+	int fps = 30;
+	std::string codec = "hevc";
+	int bitrate_kbps = 30000;
+	std::string stabilization = "preview";
+	bool ois_with_eis = true;
+	bool hdr = false;
+};
+
+/** RAII obs_data_t */
+struct ObsData {
+	obs_data_t *d;
+	explicit ObsData(obs_data_t *data) : d(data) {}
+	~ObsData()
+	{
+		if (d)
+			obs_data_release(d);
+	}
+	ObsData(const ObsData &) = delete;
+	ObsData &operator=(const ObsData &) = delete;
+};
+
+/** 블로킹 소켓에서 JSON 줄을 하나씩 꺼낸다. */
+class LineReader {
+public:
+	explicit LineReader(TcpSocket &s) : sock_(s) {}
+
+	/** 1 = 줄 받음, 0 = 타임아웃, -1 = 끊김 */
+	int next(std::string &line)
+	{
+		while (pending_.empty()) {
+			char buf[4096];
+			const int n = sock_.recv_some(buf, sizeof(buf));
+			if (n == -2)
+				return 0;
+			if (n <= 0)
+				return -1;
+			std::vector<std::string> lines;
+			splitter_.feed(buf, size_t(n), lines);
+			for (auto &l : lines)
+				pending_.push_back(std::move(l));
+		}
+		line = std::move(pending_.front());
+		pending_.pop_front();
+		return 1;
+	}
+
+private:
+	TcpSocket &sock_;
+	LineSplitter splitter_;
+	std::deque<std::string> pending_;
+};
+
+class LensBridgeSource {
+public:
+	LensBridgeSource(obs_data_t *settings, obs_source_t *source) : source_(source)
+	{
+		obs_source_set_async_unbuffered(source_, true); // 지연 최소화: OBS 쪽 버퍼링 끔
+		update(settings);
+		worker_ = std::thread(&LensBridgeSource::worker_main, this);
+	}
+
+	~LensBridgeSource()
+	{
+		stopping_ = true;
+		interrupt();
+		if (worker_.joinable())
+			worker_.join();
+	}
+
+	void update(obs_data_t *data)
+	{
+		Settings s;
+		s.adb_path = obs_data_get_string(data, "adb_path");
+		if (s.adb_path.empty())
+			s.adb_path = "adb";
+		s.serial = obs_data_get_string(data, "serial");
+		s.port = int(obs_data_get_int(data, "port"));
+		s.camera_id = obs_data_get_string(data, "camera_id");
+		if (!parse_resolution(obs_data_get_string(data, "resolution"), s.width, s.height)) {
+			s.width = 1920;
+			s.height = 1080;
+		}
+		s.fps = int(obs_data_get_int(data, "fps"));
+		s.codec = obs_data_get_string(data, "codec");
+		s.bitrate_kbps = int(obs_data_get_int(data, "bitrate"));
+		s.stabilization = obs_data_get_string(data, "stabilization");
+		s.ois_with_eis = obs_data_get_bool(data, "ois_with_eis");
+		s.hdr = obs_data_get_bool(data, "hdr");
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			settings_ = s;
+		}
+		generation_++;
+		interrupt();
+	}
+
+	void reconnect()
+	{
+		generation_++;
+		interrupt();
+	}
+
+	obs_properties_t *properties();
+
+private:
+	void interrupt()
+	{
+		control_.shutdown();
+		video_.shutdown();
+		cv_.notify_all();
+	}
+
+	bool sleep_interruptible(int ms, uint64_t gen)
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		cv_.wait_for(lock, std::chrono::milliseconds(ms),
+			     [&] { return stopping_.load() || generation_.load() != gen; });
+		return !stopping_ && generation_.load() == gen;
+	}
+
+	void set_status(const std::string &text)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		status_ = text;
+	}
+
+	void worker_main();
+	bool run_session(const Settings &s, uint64_t gen);
+	bool connect_control(Adb &adb, const Settings &s, const std::string &serial, uint64_t gen);
+	void control_main(uint64_t gen);
+	void handle_control(const std::string &line);
+	bool send_control(const std::string &json);
+	void output_frame(const AVFrame *frame, int64_t pts_us);
+
+	obs_source_t *source_;
+	std::mutex mutex_; // settings_, status_, caps_json_
+	std::condition_variable cv_;
+	Settings settings_;
+	std::string status_ = "starting";
+	std::string caps_json_;
+	std::atomic<uint64_t> generation_{0};
+	std::atomic<bool> stopping_{false};
+	std::thread worker_;
+
+	TcpSocket control_;
+	TcpSocket video_;
+	std::unique_ptr<LineReader> control_reader_;
+	std::mutex control_send_mutex_;
+	std::thread control_thread_;
+
+	Decoder decoder_;
+	int64_t ts_offset_ns_ = 0;
+	bool ts_anchored_ = false;
+	bool warned_format_ = false;
+};
+
+// ------------------------------------------------------------------ 연결·세션
+
+void LensBridgeSource::worker_main()
+{
+	while (!stopping_) {
+		const uint64_t gen = generation_.load();
+		Settings s;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			s = settings_;
+		}
+		const bool settings_changed = run_session(s, gen);
+		if (stopping_)
+			break;
+		if (!settings_changed)
+			sleep_interruptible(2000, gen); // 실패 후 재시도 간격
+	}
+}
+
+/** 반환값: 설정 변경으로 끝났으면 true (바로 재연결), 실패·끊김이면 false. */
+bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
+{
+	Adb adb(s.adb_path);
+	const std::string ver = adb.version();
+	if (ver.empty()) {
+		set_status(T("Status.NoAdb"));
+		LB_LOG(LOG_WARNING, "adb 실행 실패 (%s). platform-tools 경로를 지정하세요.", s.adb_path.c_str());
+		return false;
+	}
+
+	const auto devices = adb.devices();
+	const AdbDevice *dev = nullptr;
+	for (const auto &d : devices) {
+		if (d.state != "device")
+			continue;
+		if (s.serial.empty() || d.serial == s.serial) {
+			dev = &d;
+			break;
+		}
+	}
+	if (!dev) {
+		bool unauthorized = false;
+		for (const auto &d : devices)
+			unauthorized |= d.state == "unauthorized";
+		set_status(unauthorized ? T("Status.Unauthorized") : T("Status.NoDevice"));
+		return false;
+	}
+	const std::string serial = dev->serial;
+
+	if (!adb.is_app_installed(serial)) {
+		set_status(T("Status.NoApp"));
+		LB_LOG(LOG_WARNING, "%s 에 %s 앱이 없습니다", serial.c_str(), kAndroidPackage);
+		return false;
+	}
+	if (!adb.forward(serial, uint16_t(s.port))) {
+		set_status(T("Status.ForwardFailed"));
+		LB_LOG(LOG_WARNING, "adb forward 실패: %s", adb.last_output().c_str());
+		return false;
+	}
+
+	bool ended_by_settings = false;
+	if (connect_control(adb, s, serial, gen)) {
+		// start 요청
+		ObsData start(obs_data_create());
+		obs_data_set_string(start.d, "type", "start");
+		obs_data_set_string(start.d, "cameraId", s.camera_id.c_str());
+		obs_data_set_int(start.d, "width", s.width);
+		obs_data_set_int(start.d, "height", s.height);
+		obs_data_set_int(start.d, "fps", s.fps);
+		obs_data_set_string(start.d, "codec", s.codec.c_str());
+		obs_data_set_int(start.d, "bitrateKbps", s.bitrate_kbps);
+		obs_data_set_string(start.d, "stabilization", s.stabilization.c_str());
+		obs_data_set_bool(start.d, "oisWithEis", s.ois_with_eis);
+		obs_data_set_bool(start.d, "hdr", s.hdr);
+		send_control(obs_data_get_json(start.d));
+
+		control_thread_ = std::thread(&LensBridgeSource::control_main, this, gen);
+
+		const bool hevc = s.codec != "h264";
+		if (video_.connect("127.0.0.1", uint16_t(s.port), 2000) && video_.send_all(&kChannelVideo, 1) &&
+		    decoder_.open(hevc)) {
+			video_.set_recv_timeout(5000);
+			ts_anchored_ = false;
+			set_status(T("Status.Streaming"));
+			LB_LOG(LOG_INFO, "스트림 수신 시작 (%s %dx%d@%d, 안정화 %s)", s.codec.c_str(), s.width,
+			       s.height, s.fps, s.stabilization.c_str());
+
+			std::vector<uint8_t> payload;
+			uint8_t header_buf[kHeaderSize];
+			while (!stopping_ && generation_.load() == gen) {
+				PacketHeader h;
+				if (!video_.recv_exact(header_buf, kHeaderSize) || !parse_header(header_buf, h))
+					break;
+				payload.resize(h.size);
+				if (h.size && !video_.recv_exact(payload.data(), h.size))
+					break;
+				if (h.config) {
+					decoder_.set_config(payload.data(), payload.size());
+					continue;
+				}
+				if (!decoder_.decode(payload.data(), payload.size(), h.pts_us, h.keyframe,
+						     [this](const AVFrame *f, int64_t pts) { output_frame(f, pts); })) {
+					LB_LOG(LOG_WARNING, "디코딩 오류, 재연결");
+					break;
+				}
+			}
+		} else {
+			set_status(T("Status.VideoFailed"));
+		}
+		ended_by_settings = generation_.load() != gen && !stopping_;
+
+		send_control("{\"type\":\"stop\"}");
+	}
+
+	// 정리
+	control_.shutdown();
+	video_.shutdown();
+	if (control_thread_.joinable())
+		control_thread_.join();
+	control_reader_.reset();
+	control_.close();
+	video_.close();
+	decoder_.close();
+	adb.remove_forward(serial, uint16_t(s.port));
+	if (!ended_by_settings && !stopping_)
+		set_status(T("Status.Disconnected"));
+	return ended_by_settings;
+}
+
+/**
+ * control 채널을 열고 hello → capabilities 를 받는다.
+ * adb forward는 폰 쪽에 서버가 없어도 TCP 접속을 받아 주고 곧 끊으므로,
+ * capabilities 응답이 와야 연결된 것으로 본다. 처음 실패하면 앱을 띄우고 다시 시도한다.
+ */
+bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::string &serial, uint64_t gen)
+{
+	for (int attempt = 0; attempt < 6 && !stopping_ && generation_.load() == gen; attempt++) {
+		if (control_.connect("127.0.0.1", uint16_t(s.port), 2000) && control_.send_all(&kChannelControl, 1)) {
+			control_reader_ = std::make_unique<LineReader>(control_);
+			control_.set_recv_timeout(3000);
+			ObsData hello(obs_data_create());
+			obs_data_set_string(hello.d, "type", "hello");
+			obs_data_set_int(hello.d, "version", kProtocolVersion);
+			obs_data_set_string(hello.d, "client", "obs-plugin/0.1");
+			send_control(obs_data_get_json(hello.d));
+
+			std::string line;
+			while (control_reader_->next(line) == 1) {
+				ObsData msg(obs_data_create_from_json(line.c_str()));
+				if (!msg.d)
+					continue;
+				if (std::string(obs_data_get_string(msg.d, "type")) != "capabilities")
+					continue;
+
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					caps_json_ = line;
+				}
+				obs_data_t *device = obs_data_get_obj(msg.d, "device");
+				obs_data_array_t *cams = obs_data_get_array(msg.d, "cameras");
+				LB_LOG(LOG_INFO, "연결됨: %s %s (SDK %lld), 카메라 %zu개",
+				       device ? obs_data_get_string(device, "manufacturer") : "?",
+				       device ? obs_data_get_string(device, "model") : "?",
+				       device ? obs_data_get_int(device, "sdk") : 0LL,
+				       cams ? obs_data_array_count(cams) : size_t(0));
+				for (size_t i = 0; cams && i < obs_data_array_count(cams); i++) {
+					obs_data_t *c = obs_data_array_item(cams, i);
+					// videoStabilization은 문자열 배열이라 obs_data로 꺼내기 번거롭다 → 전체 JSON은 디버그 로그로
+					LB_LOG(LOG_INFO, "  카메라 %s (%s) OIS=%s 10bit=%s",
+					       obs_data_get_string(c, "id"), obs_data_get_string(c, "facing"),
+					       obs_data_get_bool(c, "ois") ? "yes" : "no",
+					       obs_data_get_bool(c, "tenBit") ? "yes" : "no");
+					obs_data_release(c);
+				}
+				obs_data_array_release(cams);
+				obs_data_release(device);
+
+				LB_LOG(LOG_DEBUG, "capabilities: %s", line.c_str());
+				control_.set_recv_timeout(1000);
+				set_status(T("Status.Connected"));
+				return true;
+			}
+		}
+		control_reader_.reset();
+		control_.close();
+		if (attempt == 0) {
+			set_status(T("Status.StartingApp"));
+			LB_LOG(LOG_INFO, "폰 앱 실행 시도 (%s)", serial.c_str());
+			adb.start_app(serial);
+		}
+		if (!sleep_interruptible(1500, gen))
+			return false;
+	}
+	set_status(T("Status.AppNoResponse"));
+	return false;
+}
+
+void LensBridgeSource::control_main(uint64_t gen)
+{
+	auto last_ping = std::chrono::steady_clock::now();
+	std::string line;
+	while (!stopping_ && generation_.load() == gen) {
+		const int r = control_reader_->next(line);
+		if (r < 0)
+			break;
+		if (r == 1)
+			handle_control(line);
+
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last_ping > std::chrono::seconds(2)) {
+			last_ping = now;
+			const std::string ping = "{\"type\":\"ping\",\"t\":" + std::to_string(os_gettime_ns() / 1000) + "}";
+			if (!send_control(ping))
+				break;
+		}
+	}
+	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
+}
+
+void LensBridgeSource::handle_control(const std::string &line)
+{
+	ObsData msg(obs_data_create_from_json(line.c_str()));
+	if (!msg.d)
+		return;
+	const std::string type = obs_data_get_string(msg.d, "type");
+
+	if (type == "started") {
+		obs_data_t *applied = obs_data_get_obj(msg.d, "applied");
+		if (applied) {
+			LB_LOG(LOG_INFO, "폰 적용 설정: %s", obs_data_get_json(applied));
+			obs_data_release(applied);
+		}
+	} else if (type == "stabilization") {
+		LB_LOG(LOG_INFO, "실제 적용된 안정화: OIS=%s, EIS=%s", obs_data_get_bool(msg.d, "ois") ? "on" : "off",
+		       obs_data_get_string(msg.d, "videoMode"));
+	} else if (type == "status") {
+		char buf[160];
+		snprintf(buf, sizeof(buf), "%s · %s %lld · %s %lld%% · %lld kbps%s", T("Status.Streaming"),
+			 T("Status.Thermal"), obs_data_get_int(msg.d, "thermal"), T("Status.Battery"),
+			 obs_data_get_int(msg.d, "battery"), obs_data_get_int(msg.d, "bitrateKbps"),
+			 obs_data_get_bool(msg.d, "throttled") ? " (발열로 낮춤)" : "");
+		set_status(buf);
+	} else if (type == "pong") {
+		const long long rtt_us = (long long)(os_gettime_ns() / 1000) - obs_data_get_int(msg.d, "t");
+		if (rtt_us > 50000)
+			LB_LOG(LOG_DEBUG, "control 왕복 %lld ms", rtt_us / 1000);
+	} else if (type == "error") {
+		LB_LOG(LOG_WARNING, "폰 오류: %s", obs_data_get_string(msg.d, "message"));
+		set_status(std::string(T("Status.PhoneError")) + ": " + obs_data_get_string(msg.d, "message"));
+	}
+}
+
+bool LensBridgeSource::send_control(const std::string &json)
+{
+	std::lock_guard<std::mutex> lock(control_send_mutex_);
+	return control_.send_line(json);
+}
+
+// ------------------------------------------------------------------ 프레임 출력
+
+void LensBridgeSource::output_frame(const AVFrame *frame, int64_t pts_us)
+{
+	video_format format;
+	switch (frame->format) {
+	case AV_PIX_FMT_YUV420P:
+	case AV_PIX_FMT_YUVJ420P:
+		format = VIDEO_FORMAT_I420;
+		break;
+	case AV_PIX_FMT_NV12:
+		format = VIDEO_FORMAT_NV12;
+		break;
+	case AV_PIX_FMT_YUV420P10LE:
+		format = VIDEO_FORMAT_I010;
+		break;
+	case AV_PIX_FMT_P010LE:
+		format = VIDEO_FORMAT_P010;
+		break;
+	default:
+		if (!warned_format_) {
+			LB_LOG(LOG_WARNING, "지원하지 않는 픽셀 포맷 %d", frame->format);
+			warned_format_ = true;
+		}
+		return;
+	}
+
+	obs_source_frame out = {};
+	for (int i = 0; i < MAX_AV_PLANES && i < AV_NUM_DATA_POINTERS; i++) {
+		out.data[i] = frame->data[i];
+		out.linesize[i] = uint32_t(std::abs(frame->linesize[i]));
+	}
+	out.width = uint32_t(frame->width);
+	out.height = uint32_t(frame->height);
+	out.format = format;
+
+	const bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+	const video_range_type range = full ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+	video_colorspace cs = VIDEO_CS_709;
+	if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+		cs = VIDEO_CS_2100_HLG;
+		out.trc = VIDEO_TRC_HLG;
+	}
+	video_format_get_parameters_for_format(cs, range, format, out.color_matrix, out.color_range_min,
+					       out.color_range_max);
+	out.full_range = full;
+
+	// 폰 PTS(µs)를 OBS 시계(ns)로 옮긴다. 많이 어긋나면(재연결·시계 차이) 다시 맞춘다.
+	const uint64_t now = os_gettime_ns();
+	int64_t ts = pts_us * 1000 + ts_offset_ns_;
+	if (!ts_anchored_ || std::llabs(ts - int64_t(now)) > 250'000'000LL) {
+		ts_offset_ns_ = int64_t(now) - pts_us * 1000;
+		ts_anchored_ = true;
+		ts = int64_t(now);
+	}
+	out.timestamp = uint64_t(ts);
+
+	obs_source_output_video(source_, &out);
+}
+
+// ------------------------------------------------------------------ 속성 창
+
+static bool reconnect_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	static_cast<LensBridgeSource *>(data)->reconnect();
+	return false;
+}
+
+obs_properties_t *LensBridgeSource::properties()
+{
+	Settings s;
+	std::string status, caps;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		s = settings_;
+		status = status_;
+		caps = caps_json_;
+	}
+
+	obs_properties_t *props = obs_properties_create();
+
+	obs_properties_add_text(props, "status_info", (std::string(T("Status")) + ": " + status).c_str(),
+				OBS_TEXT_INFO);
+
+	obs_property_t *dev = obs_properties_add_list(props, "serial", T("Device"), OBS_COMBO_TYPE_EDITABLE,
+						      OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(dev, T("Device.Auto"), "");
+	for (const auto &d : Adb(s.adb_path).devices()) {
+		const std::string label = d.serial + (d.model.empty() ? "" : " (" + d.model + ")") +
+					  (d.state == "device" ? "" : " [" + d.state + "]");
+		obs_property_list_add_string(dev, label.c_str(), d.serial.c_str());
+	}
+
+	// 카메라 목록: 마지막 capabilities 응답으로 채운다
+	obs_property_t *cam = obs_properties_add_list(props, "camera_id", T("Camera"), OBS_COMBO_TYPE_EDITABLE,
+						      OBS_COMBO_FORMAT_STRING);
+	bool any_cam = false;
+	if (!caps.empty()) {
+		ObsData msg(obs_data_create_from_json(caps.c_str()));
+		obs_data_array_t *cams = msg.d ? obs_data_get_array(msg.d, "cameras") : nullptr;
+		for (size_t i = 0; cams && i < obs_data_array_count(cams); i++) {
+			obs_data_t *c = obs_data_array_item(cams, i);
+			std::string label = std::string(obs_data_get_string(c, "id")) + " · " +
+					    obs_data_get_string(c, "facing");
+			if (*obs_data_get_string(c, "physicalOf"))
+				label += std::string(" · ") + T("Camera.Physical");
+			if (obs_data_get_bool(c, "ois"))
+				label += " · OIS";
+			if (obs_data_get_bool(c, "tenBit"))
+				label += " · 10bit";
+			obs_property_list_add_string(cam, label.c_str(), obs_data_get_string(c, "id"));
+			any_cam = true;
+			obs_data_release(c);
+		}
+		obs_data_array_release(cams);
+	}
+	if (!any_cam) {
+		obs_property_list_add_string(cam, "0 (back)", "0");
+		obs_property_list_add_string(cam, "1 (front)", "1");
+	}
+
+	obs_property_t *res = obs_properties_add_list(props, "resolution", T("Resolution"), OBS_COMBO_TYPE_EDITABLE,
+						      OBS_COMBO_FORMAT_STRING);
+	for (const char *r : {"3840x2160", "2560x1440", "1920x1080", "1280x720"})
+		obs_property_list_add_string(res, r, r);
+
+	obs_property_t *fps = obs_properties_add_list(props, "fps", T("FPS"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	for (int f : {24, 30, 60})
+		obs_property_list_add_int(fps, std::to_string(f).c_str(), f);
+
+	obs_property_t *codec = obs_properties_add_list(props, "codec", T("Codec"), OBS_COMBO_TYPE_LIST,
+							OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(codec, "HEVC (H.265)", "hevc");
+	obs_property_list_add_string(codec, "H.264", "h264");
+
+	obs_property_t *br = obs_properties_add_int_slider(props, "bitrate", T("Bitrate"), 2000, 100000, 1000);
+	obs_property_int_set_suffix(br, " kbps");
+
+	obs_property_t *stab = obs_properties_add_list(props, "stabilization", T("Stabilization"),
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(stab, T("Stabilization.Off"), "off");
+	obs_property_list_add_string(stab, T("Stabilization.Ois"), "ois");
+	obs_property_list_add_string(stab, T("Stabilization.Preview"), "preview");
+	obs_property_list_add_string(stab, T("Stabilization.Video"), "video");
+	obs_property_set_long_description(stab, T("Stabilization.Description"));
+
+	obs_property_t *ois_eis = obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
+	obs_property_set_long_description(ois_eis, T("OisWithEis.Description"));
+
+	obs_properties_add_bool(props, "hdr", T("Hdr"));
+
+	obs_properties_add_path(props, "adb_path", T("AdbPath"), OBS_PATH_FILE, "adb (adb adb.exe)", nullptr);
+	obs_properties_add_int(props, "port", T("Port"), 1024, 65535, 1);
+	obs_properties_add_button2(props, "reconnect", T("Reconnect"), reconnect_clicked, this);
+	return props;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ obs_source_info
+
+static const char *lb_get_name(void *)
+{
+	return T("LensBridge");
+}
+
+static void *lb_create(obs_data_t *settings, obs_source_t *source)
+{
+	return new LensBridgeSource(settings, source);
+}
+
+static void lb_destroy(void *data)
+{
+	delete static_cast<LensBridgeSource *>(data);
+}
+
+static void lb_update(void *data, obs_data_t *settings)
+{
+	static_cast<LensBridgeSource *>(data)->update(settings);
+}
+
+static obs_properties_t *lb_properties(void *data)
+{
+	return static_cast<LensBridgeSource *>(data)->properties();
+}
+
+static void lb_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_string(settings, "adb_path", "adb");
+	obs_data_set_default_string(settings, "serial", "");
+	obs_data_set_default_int(settings, "port", kDefaultPort);
+	obs_data_set_default_string(settings, "camera_id", "0");
+	obs_data_set_default_string(settings, "resolution", "1920x1080");
+	obs_data_set_default_int(settings, "fps", 30);
+	obs_data_set_default_string(settings, "codec", "hevc");
+	obs_data_set_default_int(settings, "bitrate", 30000);
+	obs_data_set_default_string(settings, "stabilization", "preview");
+	obs_data_set_default_bool(settings, "ois_with_eis", true);
+	obs_data_set_default_bool(settings, "hdr", false);
+}
+
+void lensbridge_register_source()
+{
+	obs_source_info info = {};
+	info.id = "lensbridge_source";
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE;
+	info.icon_type = OBS_ICON_TYPE_CAMERA;
+	info.get_name = lb_get_name;
+	info.create = lb_create;
+	info.destroy = lb_destroy;
+	info.update = lb_update;
+	info.get_properties = lb_properties;
+	info.get_defaults = lb_defaults;
+	obs_register_source(&info);
+}
