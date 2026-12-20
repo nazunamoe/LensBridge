@@ -182,6 +182,15 @@ class StreamSession(
         }
     }
 
+    /** surface가 지금 쓰는 미리보기일 때만 뗀다 (먼저 닫히는 이전 화면이 새 화면의 미리보기를 끊지 않게). */
+    fun clearPreview(surface: Surface) {
+        handler.post {
+            if (closed || preview !== surface) return@post
+            preview = null
+            current?.let { openCamera(it) }
+        }
+    }
+
     fun selectLens(id: String, physical: String?) {
         handler.post { changeLens(id, physical, 1f) }
     }

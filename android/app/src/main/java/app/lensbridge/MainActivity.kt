@@ -77,7 +77,7 @@ class MainActivity : Activity() {
             StreamService.active.collectLatest { session ->
                 renderLens(StreamSession.LensState())
                 if (session != null) {
-                    session.setPreview(preview)
+                    preview?.let { session.setPreview(it) } // 아직 Surface가 없으면 surfaceChanged에서 붙인다
                     session.lens.collect { renderLens(it) }
                 }
             }
@@ -155,8 +155,9 @@ class MainActivity : Activity() {
                     StreamService.active.value?.setPreview(preview)
                 }
                 override fun surfaceDestroyed(h: SurfaceHolder) {
+                    // 이 화면의 Surface일 때만 뗀다. 다른 화면이 이미 붙인 미리보기를 끊지 않게.
                     preview = null
-                    StreamService.active.value?.setPreview(null)
+                    StreamService.active.value?.clearPreview(h.surface)
                 }
             })
         }
