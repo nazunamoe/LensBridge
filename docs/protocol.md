@@ -40,14 +40,22 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 ```json
 {"type":"hello","version":1,"client":"obs-plugin/0.1"}
 {"type":"start","cameraId":"0","width":1920,"height":1080,"fps":60,
- "codec":"hevc","bitrateKbps":30000,"stabilization":"preview","hdr":false}
+ "codec":"hevc","bitrateKbps":30000,"stabilization":"preview","hdr":false,
+ "zoom":1.0,"physicalCameraId":null}
 {"type":"stop"}
 {"type":"requestKeyframe"}
 {"type":"setBitrate","bitrateKbps":20000}
+{"type":"setZoom","zoom":0.6}
 {"type":"ping","t":123456789}
 ```
 
 `stabilization`: `off` | `ois` | `preview` | `video`
+
+렌즈 선택:
+- `zoom`: 줌 배율. 논리 카메라는 배율에 따라 광각·메인·망원을 스스로 바꾼다 (`CONTROL_ZOOM_RATIO`, API 30+;
+  그 아래는 크롭 디지털 줌, 1배 미만 불가). `setZoom` 으로 스트리밍 중 세션을 끊지 않고 바꾼다.
+- `physicalCameraId`: 논리 카메라 `cameraId` 안의 물리 렌즈로 고정 (`OutputConfiguration.setPhysicalCameraId`).
+  기기가 거부하면 고정 없이 다시 열고 `notice` 로 알린다. 고정 중에는 줌을 바꾸지 않는다.
 
 ### 폰 → PC
 
@@ -57,12 +65,15 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
  "codec":"hevc","stabilization":"preview","hdr":false}}
 {"type":"stabilization","ois":true,"videoMode":"preview"}
 {"type":"status","thermal":0,"battery":87,"charging":true,"bitrateKbps":30000}
+{"type":"lens","activePhysicalId":"2","fixed":false,"zoom":0.6}
+{"type":"notice","message":"..."}
 {"type":"pong","t":123456789,"deviceUs":987654321}
 {"type":"error","message":"..."}
 {"type":"stopped"}
 ```
 
-`stabilization` 메시지는 첫 `CaptureResult` 와, 적용 값이 바뀔 때마다 보낸다.
+`stabilization`, `lens` 메시지는 첫 `CaptureResult` 와, 적용 값이 바뀔 때마다 보낸다.
+`lens.activePhysicalId` 는 `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` (지금 실제로 찍고 있는 렌즈).
 요청한 모드가 아니라 **실제로 적용된 모드**다.
 
 ### capabilities.cameras[] 항목
@@ -78,9 +89,9 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
   "fpsRanges": [[15,30],[30,30],[60,60]],
   "sizes": [[3840,2160],[1920,1080]],
   "tenBit": true,
-  "zoomRange": [0.6, 10.0],
+  "zoomRange": [0.6, 10.0], "zoomMin": 0.6, "zoomMax": 10.0,
   "timestampSource": "realtime",
-  "focalLengths": [6.7],
+  "focalLengths": [6.7], "focalLength": 6.7,
   "oisSamples": false
 }
 ```
@@ -91,7 +102,7 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 
 ```json
 {"type":"frame","ptsUs":123456,"exposureNs":8000000,"rollingShutterSkewNs":12000000,
- "ois":1,"videoStab":2,"zoom":1.0}
+ "ois":1,"videoStab":2,"zoom":1.0,"physicalId":"4"}
 ```
 
 Phase 3에서 `{"type":"gyro","samples":[[tUs,x,y,z],...]}`, `{"type":"oisSamples",...}` 추가 예정.

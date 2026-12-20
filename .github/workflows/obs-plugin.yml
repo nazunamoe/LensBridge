@@ -36,6 +36,10 @@ jobs:
           python tools/lb_receive.py --no-adb --probe --caps-json caps.json
           python tools/lb_receive.py --no-adb --stab video --seconds 2 -o out.bin --meta meta.jsonl
           python tools/lb_receive.py --no-adb --camera 1 --stab preview --seconds 1
+          python tools/lb_receive.py --no-adb --zoom-sweep 0.6,3 --seconds 5 | tee zoom.log
+          grep -q "렌즈 2 · 0.60x" zoom.log && grep -q "렌즈 3 · 3.00x" zoom.log
+          python tools/lb_receive.py --no-adb --physical 2 --seconds 1.5 | tee lens.log
+          grep -q "렌즈 2 (고정)" lens.log
           test -s out.bin
           test "$(wc -l < meta.jsonl)" -gt 10
           python -c "import json; c=json.load(open('caps.json')); assert c['type']=='capabilities' and c['cameras']"

@@ -8,6 +8,8 @@ Annex-B 파일(.h265/.h264)로 저장한다. ffplay 등으로 바로 재생할 �
   python tools/lb_receive.py --probe
   python tools/lb_receive.py --stab preview --fps 60 -o preview.h265 --seconds 10
   python tools/lb_receive.py --stab video --no-ois-with-eis -o video_noois.h265
+  python tools/lb_receive.py --zoom-sweep 0.6,1,3,1 --seconds 10      # 줌에 따른 렌즈 자동 전환 확인
+  python tools/lb_receive.py --camera 0 --physical 2 -o ultrawide.h265 # 물리 렌즈 고정
 """
 from __future__ import annotations
 
@@ -117,14 +119,18 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
 def print_capabilities(caps: dict) -> None:
     dev = caps.get("device", {})
     print(f"\n기기: {dev.get('manufacturer')} {dev.get('model')}  (Android {dev.get('release')}, SDK {dev.get('sdk')})")
-    print(f"{'ID':<5}{'방향':<7}{'종류':<10}{'OIS':<5}{'EIS 모드':<20}{'최대 fps':<9}{'최대 크기':<12}{'10bit':<6}{'OIS샘플'}")
+    print(f"{'ID':<5}{'방향':<7}{'종류':<10}{'초점':<8}{'OIS':<5}{'EIS 모드':<20}{'최대 fps':<9}{'최대 크기':<12}{'10bit':<6}{'OIS샘플'}")
     for c in caps.get("cameras", []):
         kind = f"물리({c['physicalOf']})" if c.get("physicalOf") else ("논리" if c.get("logical") else "단일")
         fps = max((r[1] for r in c.get("fpsRanges", [])), default=0)
         size = c.get("sizes", [[0, 0]])[0] if c.get("sizes") else [0, 0]
-        print(f"{c['id']:<5}{c.get('facing', ''):<7}{kind:<10}{'O' if c.get('ois') else '-':<5}"
+        focal = f"{c['focalLength']:.1f}mm" if c.get("focalLength") else "-"
+        print(f"{c['id']:<5}{c.get('facing', ''):<7}{kind:<10}{focal:<8}{'O' if c.get('ois') else '-':<5}"
               f"{','.join(c.get('videoStabilization', [])):<20}{fps:<9}{size[0]}x{size[1]:<7}"
               f"{'O' if c.get('tenBit') else '-':<6}{'O' if c.get('oisSamples') else '-'}")
+    zoomed = [c for c in caps.get("cameras", []) if c.get("zoomMax")]
+    for c in zoomed:
+        print(f"  카메라 {c['id']} 줌 범위 {c['zoomMin']}x ~ {c['zoomMax']}x (이 안에서 렌즈 자동 전환)")
     encs = [e for e in caps.get("encoders", []) if e.get("hardware")]
     if encs:
         print("\n하드웨어 인코더:")
@@ -176,6 +182,9 @@ def main() -> int:
     p.add_argument("--stab", choices=["off", "ois", "preview", "video"], default="preview")
     p.add_argument("--no-ois-with-eis", action="store_true", help="EIS 사용 시 OIS를 끈다")
     p.add_argument("--hdr", action="store_true", help="10비트 HLG (HEVC)")
+    p.add_argument("--zoom", type=float, default=1.0, help="줌 배율 (논리 카메라는 배율로 렌즈 자동 전환)")
+    p.add_argument("--physical", help="논리 카메라 안의 물리 렌즈 ID로 고정 (--probe 의 '물리(...)' 항목)")
+    p.add_argument("--zoom-sweep", help="스트리밍 중 2초마다 바꿀 줌 배율 목록, 예: 0.6,1,3")
     p.add_argument("-o", "--output", help="저장할 Annex-B 파일 (.h265 / .h264)")
     p.add_argument("--meta", help="프레임 메타를 JSON lines로 저장")
     p.add_argument("--seconds", type=float, default=0, help="이 시간 후 종료 (0 = Ctrl+C 까지)")
@@ -218,6 +227,11 @@ def main() -> int:
                 elif t == "status":
                     print(f"[폰] 발열 {msg.get('thermal')} · 배터리 {msg.get('battery')}% · "
                           f"{msg.get('bitrateKbps')} kbps{' (발열로 낮춤)' if msg.get('throttled') else ''}")
+                elif t == "lens":
+                    lens = msg.get("activePhysicalId") or "-"
+                    print(f"[폰] 렌즈 {lens}{' (고정)' if msg.get('fixed') else ''} · {msg.get('zoom', 1):.2f}x")
+                elif t == "notice":
+                    print(f"[폰] 알림: {msg.get('message')}")
                 elif t == "error":
                     print(f"[폰] 오류: {msg.get('message')}")
                 elif t != "pong":
@@ -229,7 +243,23 @@ def main() -> int:
             "type": "start", "cameraId": args.camera, "width": width, "height": height, "fps": args.fps,
             "codec": args.codec, "bitrateKbps": args.bitrate, "stabilization": args.stab,
             "oisWithEis": not args.no_ois_with_eis, "hdr": args.hdr,
+            "zoom": args.zoom, "physicalCameraId": args.physical,
         })
+
+        if args.zoom_sweep:
+            steps = [float(z) for z in args.zoom_sweep.split(",") if z.strip()]
+
+            def sweep() -> None:
+                for z in steps:
+                    if stop.wait(2.0):
+                        return
+                    print(f"→ 줌 {z}x 요청")
+                    try:
+                        ctrl.send({"type": "setZoom", "zoom": z})
+                    except OSError:
+                        return
+
+            threading.Thread(target=sweep, daemon=True).start()
 
         meta_file = None
         if args.meta:

@@ -25,7 +25,16 @@ CAPS = {
         {"id": "0", "facing": "back", "logical": True, "physicalIds": ["2", "3"], "ois": True,
          "videoStabilization": ["off", "on", "preview"], "fpsRanges": [[15, 30], [30, 30], [60, 60]],
          "sizes": [[3840, 2160], [1920, 1080]], "tenBit": True, "zoomRange": [0.6, 10.0],
+         "zoomMin": 0.6, "zoomMax": 10.0, "focalLengths": [6.7], "focalLength": 6.7,
          "timestampSource": "realtime", "oisSamples": True},
+        {"id": "2", "physicalOf": "0", "facing": "back", "logical": False, "physicalIds": [], "ois": False,
+         "videoStabilization": ["off", "on"], "fpsRanges": [[30, 30]], "sizes": [[1920, 1080]],
+         "tenBit": False, "focalLengths": [2.2], "focalLength": 2.2, "timestampSource": "realtime",
+         "oisSamples": False},
+        {"id": "3", "physicalOf": "0", "facing": "back", "logical": False, "physicalIds": [], "ois": True,
+         "videoStabilization": ["off", "on"], "fpsRanges": [[30, 30]], "sizes": [[1920, 1080]],
+         "tenBit": False, "focalLengths": [19.0], "focalLength": 19.0, "timestampSource": "realtime",
+         "oisSamples": False},
         {"id": "1", "facing": "front", "logical": False, "physicalIds": [], "ois": False,
          "videoStabilization": ["off"], "fpsRanges": [[30, 30]], "sizes": [[1920, 1080]],
          "tenBit": False, "timestampSource": "realtime", "oisSamples": False},
@@ -42,7 +51,17 @@ class Device:
         self.video: socket.socket | None = None
         self.meta: socket.socket | None = None
         self.config: dict | None = None
+        self.fixed: str | None = None
         self.streaming = threading.Event()
+
+    def send_lens(self, zoom: float) -> None:
+        """논리 카메라 흉내: 0.6~1 미만은 광각(2), 1~3 미만은 메인(0의 기본), 3 이상은 망원(3)."""
+        if self.fixed:
+            self.send_control({"type": "lens", "activePhysicalId": self.fixed, "fixed": True, "zoom": 1.0})
+            return
+        zoom = max(0.6, min(10.0, zoom))
+        active = "2" if zoom < 1.0 else ("3" if zoom >= 3.0 else "4")
+        self.send_control({"type": "lens", "activePhysicalId": active, "fixed": False, "zoom": zoom})
 
     def send_control(self, obj: dict) -> None:
         with self.lock:
@@ -78,7 +97,14 @@ class Device:
                     self.send_control({"type": "started", "applied": applied})
                     self.send_control({"type": "stabilization", "ois": cam["ois"] and effective != "off",
                                        "videoMode": {"preview": "preview", "video": "video"}.get(effective, "off")})
+                    self.fixed = msg.get("physicalCameraId")
+                    self.send_lens(float(msg.get("zoom") or 1.0))
                     self.streaming.set()
+                elif t == "setZoom":
+                    if self.fixed:
+                        self.send_control({"type": "notice", "message": "렌즈가 고정되어 있어 줌을 바꿀 수 없습니다"})
+                    else:
+                        self.send_lens(float(msg.get("zoom", 1.0)))
                 elif t == "stop":
                     self.streaming.clear()
                     self.send_control({"type": "stopped"})
