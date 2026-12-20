@@ -82,7 +82,8 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 보내 끊겨 있던 동안의 로그를 받고(`logs`), 그 뒤로는 한 줄씩(`log`) 받는다.
 
 연결 감시: PC는 2초마다 `ping` 을 보내고 8초 동안 `pong` 이 없으면 다시 연결한다. 영상은 평소 8초,
-시작·렌즈 전환 중(`started`·`lens` 를 받기 전)에는 20초 동안 오지 않으면 다시 연결한다.
+시작·렌즈 전환 중(`started`·`lens` 를 받기 전)과 `notice` 를 받은 뒤(폰이 스스로 복구 중일 수 있음)에는
+20초 동안 오지 않으면 다시 연결한다.
 
 `stabilization`, `lens` 메시지는 첫 `CaptureResult` 와, 적용 값이 바뀔 때마다 보낸다.
 `lens.activePhysicalId` 는 `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` (지금 실제로 찍고 있는 렌즈).

@@ -307,6 +307,10 @@ void LensBridgeSource::worker_main()
 /** 반환값: 설정 변경으로 끝났으면 true (바로 재연결), 실패·끊김이면 false. */
 bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 {
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		end_reason_.clear(); // 지난 세션·시작 때 남은 이유가 이번 세션에 찍히지 않게
+	}
 	Adb adb(s.adb_path);
 	const std::string ver = adb.version();
 	if (ver.empty()) {
@@ -672,6 +676,8 @@ void LensBridgeSource::handle_control(const std::string &line)
 		std::lock_guard<std::mutex> lock(mutex_);
 		lens_ = buf;
 	} else if (type == "notice") {
+		// 폰이 스스로 복구 중일 수 있다 (멈춤 감지 → 카메라·인코더 재시작). 그동안은 영상이 끊겨도 기다린다.
+		switch_until_ms_ = now_ms() + kSwitchStallMs;
 		LB_LOG(LOG_INFO, "폰 알림: %s", obs_data_get_string(msg.d, "message"));
 		set_status(obs_data_get_string(msg.d, "message"));
 	} else if (type == "status" && streaming_) {
