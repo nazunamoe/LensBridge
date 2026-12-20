@@ -48,6 +48,14 @@ ffplay test.h265                                   # 흔들림 비교
 ```
 
 `--stab off / ois / preview / video` 로 바꿔 가며 같은 동작을 찍어 비교하면 된다.
+EIS를 켤 때 OIS를 같이 켤지 여부는 `--no-ois-with-eis` 로 비교한다(Camera2 문서는 둘 중 하나만 켜기를 권한다).
+
+폰 없이 프로토콜만 시험하려면 가짜 기기를 쓴다:
+
+```bash
+python tools/fake_device.py --port 27183 &
+python tools/lb_receive.py --no-adb --seconds 3 -o /tmp/fake.bin --meta /tmp/meta.jsonl
+```
 
 ## OBS 플러그인 빌드
 
