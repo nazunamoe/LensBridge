@@ -23,6 +23,9 @@ class VideoEncoder(
          *   (인코더 버퍼에서 한 번만 복사).
          */
         fun onPacket(ptsUs: Long, flags: Long, framed: ByteArray)
+
+        /** 인코더가 오류로 멈췄다 (출력 루프가 끝남). 받는 쪽이 바로 복구하게 한다. */
+        fun onEncoderError(message: String) {}
     }
 
     private lateinit var codec: MediaCodec
@@ -142,8 +145,12 @@ class VideoEncoder(
                     }
                 }
             }
-        } catch (e: IllegalStateException) {
-            if (running) DiagLog.e(TAG, "인코더 루프 오류", e)
+        } catch (e: IllegalStateException) { // MediaCodec.CodecException 포함
+            if (running) {
+                DiagLog.e(TAG, "인코더 루프 오류", e)
+                // 멈춤 감시(4초)를 기다리지 않고 바로 알린다. 이미 바뀐 인코더면 알리지 않는다.
+                if (!detached) sink.onEncoderError(e.message ?: e.javaClass.simpleName)
+            }
         }
     }
 

@@ -41,8 +41,10 @@ class StreamServer(private val session: StreamSession) {
     }
 
     private fun dispatch(socket: LocalSocket) {
+        // 채널 바이트를 안 보내고 붙잡고만 있는 연결이 스레드를 계속 차지하지 않게 잠깐만 기다린다
         val channel = try {
-            socket.inputStream.read()
+            socket.soTimeout = CHANNEL_BYTE_TIMEOUT_MS
+            socket.inputStream.read().also { socket.soTimeout = 0 }
         } catch (e: IOException) {
             -1
         }
@@ -72,5 +74,6 @@ class StreamServer(private val session: StreamSession) {
 
     companion object {
         private const val TAG = "LB.Server"
+        private const val CHANNEL_BYTE_TIMEOUT_MS = 3_000
     }
 }

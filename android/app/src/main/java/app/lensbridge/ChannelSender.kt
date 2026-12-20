@@ -119,7 +119,7 @@ class ChannelSender(
             try {
                 s.outputStream.write(item.bytes)
                 s.outputStream.flush()
-            } catch (e: IOException) {
+            } catch (e: Exception) { // IOException 말고도(예: 소켓 내부 오류) 스레드가 죽으면 영상이 영영 멈춘다
                 DiagLog.i(TAG, "$name 채널 끊김: ${e.message}")
                 synchronized(lock) {
                     if (socket === s) {

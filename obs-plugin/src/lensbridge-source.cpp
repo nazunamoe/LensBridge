@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <memory>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -282,6 +283,24 @@ private:
 	bool run_session(const Settings &s, uint64_t gen);
 	bool connect_control(Adb &adb, const Settings &s, const std::string &serial, uint64_t gen);
 	void control_main(uint64_t gen);
+	void control_loop(uint64_t gen);
+	/** run_session 도중 예외가 났을 때 소켓·스레드·디코더를 정리한다. */
+	void cleanup_after_exception()
+	{
+		streaming_ = false;
+		control_.shutdown();
+		video_.shutdown();
+		if (control_thread_.joinable())
+			control_thread_.join();
+		control_reader_.reset();
+		{
+			std::lock_guard<std::mutex> lock(control_send_mutex_);
+			control_.close();
+		}
+		video_.close();
+		decoder_.close();
+		set_status(T("Status.Disconnected"));
+	}
 	void handle_control(const std::string &line);
 	bool send_control(const std::string &json);
 	void output_frame(const AVFrame *frame, int64_t pts_us);
@@ -296,6 +315,9 @@ private:
 	std::string status_ = "starting";
 	std::string lens_;
 	std::string caps_json_;
+	// 속성 창의 기기 목록. UI 스레드에서 adb를 부르면 adb 서버가 뜨는 동안(수 초) OBS가 멈추므로
+	// worker가 연결을 시도할 때마다 받아 둔 목록을 쓴다 (mutex_).
+	std::vector<AdbDevice> devices_cache_;
 	std::atomic<bool> streaming_{false};
 	std::atomic<bool> live_lens_{false};
 	std::atomic<bool> live_reconfig_{false}; // 폰 앱이 reconfigure를 지원 (capabilities.liveReconfig)
@@ -343,7 +365,17 @@ void LensBridgeSource::worker_main()
 			std::lock_guard<std::mutex> lock(mutex_);
 			s = settings_;
 		}
-		const bool settings_changed = run_session(s, gen);
+		// 이 스레드에서 예외가 새면 OBS 전체가 종료된다. 세션 하나만 실패로 보고 다시 시도한다.
+		bool settings_changed = false;
+		try {
+			settings_changed = run_session(s, gen);
+		} catch (const std::exception &e) {
+			LB_LOG(LOG_ERROR, "세션 오류 (다시 시도): %s", e.what());
+			cleanup_after_exception();
+		} catch (...) {
+			LB_LOG(LOG_ERROR, "세션 오류 (다시 시도)");
+			cleanup_after_exception();
+		}
 		if (stopping_)
 			break;
 		if (!settings_changed)
@@ -368,6 +400,18 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	adb_checked_path_ = s.adb_path;
 
 	const auto devices = adb.devices();
+	{
+		bool changed;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			changed = devices_cache_.size() != devices.size();
+			for (size_t i = 0; !changed && i < devices.size(); i++)
+				changed = devices_cache_[i].serial != devices[i].serial || devices_cache_[i].state != devices[i].state;
+			devices_cache_ = devices;
+		}
+		if (changed)
+			obs_source_update_properties(source_); // 열려 있는 속성 창의 기기 목록을 갱신
+	}
 	const AdbDevice *dev = nullptr;
 	for (const auto &d : devices) {
 		if (d.state != "device")
@@ -663,6 +707,19 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 
 void LensBridgeSource::control_main(uint64_t gen)
 {
+	try {
+		control_loop(gen);
+	} catch (const std::exception &e) {
+		LB_LOG(LOG_ERROR, "control 처리 오류: %s", e.what());
+		set_end_reason("control 처리 오류");
+	} catch (...) {
+		set_end_reason("control 처리 오류");
+	}
+	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
+}
+
+void LensBridgeSource::control_loop(uint64_t gen)
+{
 	auto last_ping = std::chrono::steady_clock::now();
 	std::string line;
 	while (!stopping_ && generation_.load() == gen) {
@@ -691,7 +748,6 @@ void LensBridgeSource::control_main(uint64_t gen)
 			break;
 		}
 	}
-	video_.shutdown(); // control이 끊기면 video 루프도 끝낸다
 }
 
 void LensBridgeSource::handle_control(const std::string &line)
@@ -874,11 +930,13 @@ obs_properties_t *LensBridgeSource::properties()
 {
 	Settings s;
 	std::string status, caps;
+	std::vector<AdbDevice> devices;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		s = settings_;
 		status = status_;
 		caps = caps_json_;
+		devices = devices_cache_;
 	}
 
 	obs_properties_t *props = obs_properties_create();
@@ -890,7 +948,7 @@ obs_properties_t *LensBridgeSource::properties()
 						      OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(dev, T("Device.Auto"), "");
 	bool found_device = s.serial.empty();
-	for (const auto &d : Adb(s.adb_path).devices()) {
+	for (const auto &d : devices) {
 		found_device |= s.serial == d.serial;
 		const std::string label = d.serial + (d.model.empty() ? "" : " (" + d.model + ")") +
 					  (d.state == "device" ? "" : " [" + d.state + "]");

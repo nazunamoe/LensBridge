@@ -614,6 +614,10 @@ class StreamSession(
         )
     }
 
+    override fun onEncoderError(message: String) {
+        handler.post { if (!closed && encoder != null && !changingFormat) recoverStalled("인코더 오류: $message") }
+    }
+
     /** 12바이트 헤더(pts|flags, 크기) + 본문을 한 덩어리로 (전송 스레드가 한 번에 쓴다). */
     private fun packet(ptsUs: Long, flags: Long, data: ByteArray): ByteArray =
         ByteBuffer.allocate(12 + data.size)
