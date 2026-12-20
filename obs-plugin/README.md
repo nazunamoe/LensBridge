@@ -25,7 +25,13 @@ cmake --build build && ctest --test-dir build
 
 [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate) 의 `.deps` (obs-studio + obs-deps) 를 쓰는 것이 가장 쉽다.
 
-**Windows (Visual Studio 2022)**
+**Windows: CI 방식 (권장)**
+
+`.github/scripts/build-windows.ps1` 이 하는 일: OBS 소스(같은 태그)의 `libobs` 헤더 + 공식 배포판 `obs.dll` 에서 만든 `obs.lib`
++ 그 OBS가 쓰는 obs-deps(FFmpeg)로 빌드하고, 플러그인이 요구하는 DLL이 배포판에 모두 있는지 검사한 뒤 adb를 동봉한다.
+로컬에서도 VS 2022 + `gh` CLI가 있으면 `$env:OBS_VERSION='33.0.3'; ./.github/scripts/build-windows.ps1` 로 똑같이 돌릴 수 있다.
+
+**Windows: obs-studio를 직접 빌드한 경우**
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
@@ -50,3 +56,4 @@ sudo cmake --install build --prefix /usr
 - [ ] 시계 동기화(ping/pong)로 PTS → OBS 시계 오프셋 정밀 추정
 - [ ] 폰 마이크 오디오 채널
 - [ ] adb 버전 충돌 감지 (다른 도구의 adb 서버와 버전이 다르면 경고)
+- [x] Windows 빌드 + adb 동봉 (CI)

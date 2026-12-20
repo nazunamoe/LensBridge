@@ -45,9 +45,18 @@ LensBridge/
 | 워크플로 | 산출물 | 내용 |
 | --- | --- | --- |
 | Android | `LensBridge-debug-apk` | 폰에 바로 설치할 디버그 APK, `lint-report` |
-| OBS plugin & tools | `lensbridge-obs-plugin-linux` | Linux용 `lensbridge.so` + 로케일 (프로토콜 테스트·가짜 기기 E2E 통과 후) |
+| OBS plugin & tools | `LensBridge-OBS-33.0.3-Windows-x64` | **Windows 설치용**: `lensbridge.dll` + 로케일 + adb 동봉, `설치방법.txt` |
+| OBS plugin & tools | `lensbridge-obs-plugin-linux` | Linux용 `lensbridge.so` + 로케일 |
 
-Windows용 플러그인(.dll) 빌드는 아직 없다 (TODO).
+### Windows OBS에 설치
+
+1. Actions에서 `LensBridge-OBS-…-Windows-x64` 를 받아 압축을 푼다.
+2. OBS를 끄고, 안의 `obs-plugins`, `data` 폴더를 OBS 설치 폴더(기본 `C:\Program Files\obs-studio`)에 덮어쓴다.
+3. OBS → 소스 추가 → **LensBridge (안드로이드 USB 카메라)**.
+
+adb는 플러그인에 들어 있으므로 따로 설치할 필요가 없다(속성의 adb 경로를 비워 두면 동봉 adb 사용).
+OBS 33.0.3 기준으로 빌드하며, CI가 플러그인이 요구하는 DLL(`obs.dll`, FFmpeg)이 그 배포판에 모두 있는지 검사한다.
+다른 OBS 메이저 버전에서는 `.github/workflows/obs-plugin.yml` 의 `OBS_VERSION` 을 바꿔 다시 빌드하면 된다.
 
 ## 빠른 시작 (Phase 0 검증)
 
