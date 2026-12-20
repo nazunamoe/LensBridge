@@ -1,7 +1,6 @@
 package app.lensbridge
 
 import android.net.LocalSocket
-import android.util.Log
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -38,7 +37,7 @@ class ControlConnection(
                 }
             }
         } catch (e: IOException) {
-            if (!closed) Log.i(TAG, "control 끊김: ${e.message}")
+            if (!closed) DiagLog.i(TAG, "control 끊김: ${e.message}")
         } finally {
             close()
         }

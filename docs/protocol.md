@@ -47,6 +47,7 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"setBitrate","bitrateKbps":20000}
 {"type":"setZoom","zoom":0.6}
 {"type":"ping","t":123456789}
+{"type":"getLogs","epoch":1734650000000,"after":42}
 ```
 
 `stabilization`: `off` | `ois` | `preview` | `video`
@@ -56,11 +57,13 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
   그 아래는 크롭 디지털 줌, 1배 미만 불가). `setZoom` 으로 스트리밍 중 세션을 끊지 않고 바꾼다.
 - `physicalCameraId`: 논리 카메라 `cameraId` 안의 물리 렌즈로 고정 (`OutputConfiguration.setPhysicalCameraId`).
   기기가 거부하면 고정 없이 다시 열고 `notice` 로 알린다. 고정 중에는 줌을 바꾸지 않는다.
+  `physicalCameraId` 가 `cameraId` 에 속한 렌즈가 아니면(다른 폰에서 고른 렌즈 등) 다른 카메라를 찾지 않고
+  `cameraId` 를 자동 렌즈로 열며 `notice` 로 알린다.
 
 ### 폰 → PC
 
 ```json
-{"type":"capabilities","protocol":1,"device":{...},"cameras":[...],"encoders":[...]}
+{"type":"capabilities","protocol":1,"device":{...},"app":{"versionName":"0.1.0+abc1234","versionCode":57,"logEpoch":1734650000000},"cameras":[...],"encoders":[...]}
 {"type":"started","applied":{"cameraId":"0","width":1920,"height":1080,"fps":60,
  "codec":"hevc","stabilization":"preview","hdr":false}}
 {"type":"stabilization","ois":true,"videoMode":"preview"}
@@ -70,7 +73,17 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 {"type":"pong","t":123456789,"deviceUs":987654321}
 {"type":"error","message":"..."}
 {"type":"stopped"}
+{"type":"logs","epoch":1734650000000,"lines":[{"seq":43,"line":"LB.Session: 송출 시작 요청 ..."}]}
+{"type":"log","epoch":1734650000000,"seq":44,"line":"LB.Camera: 카메라 0 열림 (210ms)"}
 ```
+
+진단 로그: 폰 앱은 최근 로그 300줄을 메모리에 둔다. `epoch` 는 앱 프로세스가 시작된 시각(ms)으로,
+바뀌면 줄 번호(`seq`)가 1부터 다시 시작한다. PC는 연결할 때 지난번에 받은 `epoch`·`seq` 를 `getLogs` 로
+보내 끊겨 있던 동안의 로그를 받고(`logs`), 그 뒤로는 한 줄씩(`log`) 받는다.
+
+연결 감시: PC는 2초마다 `ping` 을 보내고 8초 동안 `pong` 이 없으면 다시 연결한다. 영상은 평소 8초,
+시작·렌즈 전환 중(`started`·`lens` 를 받기 전)과 `notice` 를 받은 뒤(폰이 스스로 복구 중일 수 있음)에는
+20초 동안 오지 않으면 다시 연결한다.
 
 `stabilization`, `lens` 메시지는 첫 `CaptureResult` 와, 적용 값이 바뀔 때마다 보낸다.
 `lens.activePhysicalId` 는 `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` (지금 실제로 찍고 있는 렌즈).

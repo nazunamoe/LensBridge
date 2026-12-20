@@ -44,6 +44,16 @@ jobs:
           test "$(wc -l < meta.jsonl)" -gt 10
           python -c "import json; c=json.load(open('caps.json')); assert c['type']=='capabilities' and c['cameras']"
 
+      - name: 렌즈 전환 반복 시험 (soak)
+        working-directory: tools
+        run: |
+          python fake_device.py --port 27183 &
+          sleep 1
+          python test_live_lens.py
+          python soak_test.py --switches 60 --hold 0.1 --seed 1 | tee soak.log
+          grep -q "실패 0, 끊김 0" soak.log
+          grep -q "받은 폰 로그" soak.log
+
   linux-plugin:
     name: 플러그인 빌드 (Linux)
     runs-on: ubuntu-24.04

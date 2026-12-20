@@ -6,7 +6,6 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 
@@ -89,7 +88,7 @@ class VideoEncoder(
 
         running = true
         drainThread = Thread(::drainLoop, "lb-encoder").apply { start() }
-        Log.i(TAG, "인코더 시작: $name $format")
+        DiagLog.i(TAG, "인코더 시작: $name $format")
         return inputSurface
     }
 
@@ -140,7 +139,7 @@ class VideoEncoder(
                 }
             }
         } catch (e: IllegalStateException) {
-            if (running) Log.e(TAG, "인코더 루프 오류", e)
+            if (running) DiagLog.e(TAG, "인코더 루프 오류", e)
         }
     }
 

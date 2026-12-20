@@ -17,7 +17,6 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
-import android.util.Log
 import android.util.Range
 import android.view.Surface
 import java.util.concurrent.Executor
@@ -25,7 +24,8 @@ import kotlin.math.abs
 import org.json.JSONObject
 
 /** 실제로 열 카메라: 논리 카메라 ID + (선택) 그 안의 물리 렌즈 ID */
-data class CameraTarget(val openId: String, val physicalId: String?)
+/** @param missingPhysicalId 요청한 렌즈가 이 기기에 없어 자동 렌즈로 바꿨을 때 그 렌즈 ID */
+data class CameraTarget(val openId: String, val physicalId: String?, val missingPhysicalId: String? = null)
 
 /**
  * Camera2로 인코더 Surface 하나에 영상을 흘려보낸다.
@@ -55,11 +55,21 @@ class CameraController(
     private var lastResultMs = 0L
 
     private var preview = initialPreview
+    /** 물리 렌즈 고정이 거부돼 다시 시도할 때 되돌릴 미리보기 (렌즈 전환 때마다 바뀐다). */
+    private var basePreview = initialPreview
     @Volatile
     private var closed = false
     private val executor = Executor { handler.post(it) }
 
+    @Volatile
     private var device: CameraDevice? = null
+    @Volatile
+    private var openedId: String? = null
+    // 세션만 다시 만들 때(렌즈 전환) 쓰는 값. 카메라 스레드에서만 바꾼다.
+    private var openedSurface: Surface? = null
+    private var openedStab: ResolvedStabilization? = null
+    private var openedFps: Range<Int>? = null
+    private var stepStartMs = 0L
     private var session: CameraCaptureSession? = null
     private var requestBuilder: CaptureRequest.Builder? = null
     private var fixedPhysicalId: String? = null
@@ -100,11 +110,17 @@ class CameraController(
         activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         requestedZoom = config.zoom
+        openedSurface = surface
+        openedStab = stab
+        openedFps = fpsRange
 
+        stepStartMs = SystemClock.elapsedRealtime()
         manager.openCamera(target.openId, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (closed) { camera.close(); return }
+                DiagLog.i(TAG, "카메라 ${target.openId} 열림 (${SystemClock.elapsedRealtime() - stepStartMs}ms)")
                 device = camera
+                openedId = target.openId
                 try {
                     createSession(camera, config, surface, stab, fpsRange, target.physicalId)
                 } catch (e: Exception) {
@@ -126,6 +142,45 @@ class CameraController(
                 listener.onCameraError("카메라 오류 코드 $error")
             }
         })
+    }
+
+    /** 이 컨트롤러가 연 카메라 안에서 렌즈만 바꿀 수 있는가 (같은 논리 카메라가 열려 있음). */
+    fun canSwitchWithin(target: CameraTarget): Boolean =
+        !closed && device != null && openedId == target.openId
+
+    /**
+     * 카메라를 연 채로 세션만 새로 만들어 렌즈(물리 ID)·줌·미리보기를 바꾼다.
+     * 카메라를 닫았다 여는 것보다 훨씬 빠르고, 카메라 서비스의 닫기 대기로 멈추는 일이 없다.
+     * 새 세션을 만들면 이전 세션은 카메라가 알아서 닫는다.
+     */
+    fun switchLens(config: StreamConfig, target: CameraTarget, newPreview: Surface?) {
+        handler.post {
+            val camera = device
+            val surface = openedSurface
+            val stab = openedStab
+            val fps = openedFps
+            if (closed) return@post
+            if (camera == null || surface == null || stab == null || fps == null) {
+                listener.onCameraError("렌즈 전환: 카메라가 열려 있지 않음")
+                return@post
+            }
+            preview = newPreview
+            basePreview = newPreview
+            requestedZoom = config.zoom
+            session = null
+            requestBuilder = null
+            // 새 세션의 첫 결과에서 렌즈 정보를 다시 알리도록
+            lastOis = Int.MIN_VALUE
+            lastVs = Int.MIN_VALUE
+            lastActivePhysical = null
+            lastZoom = Float.NaN
+            stepStartMs = SystemClock.elapsedRealtime()
+            try {
+                createSession(camera, config, surface, stab, fps, target.physicalId)
+            } catch (e: Exception) {
+                listener.onCameraError("렌즈 전환 실패: ${e.message}")
+            }
+        }
     }
 
     private fun createSession(
@@ -196,6 +251,7 @@ class CameraController(
                 override fun onConfigured(s: CameraCaptureSession) {
                     if (closed) { s.close(); return }
                     session = s
+                    DiagLog.i(TAG, "세션 구성 완료 (${SystemClock.elapsedRealtime() - stepStartMs}ms, 렌즈 ${physicalId ?: "자동"}, 미리보기 ${if (view != null) "있음" else "없음"})")
                     requestBuilder = builder
                     fixedPhysicalId = physicalId
                     try {
@@ -231,7 +287,7 @@ class CameraController(
             val now = SystemClock.elapsedRealtime()
             when {
                 now - lastResultMs > STALL_MS -> {
-                    Log.w(TAG, "미리보기 동시 출력 중 멈춤 감지 (${now - lastResultMs}ms 동안 프레임 없음)")
+                    DiagLog.w(TAG, "미리보기 동시 출력 중 멈춤 감지 (${now - lastResultMs}ms 동안 프레임 없음)")
                     listener.onPreviewStall()
                 }
                 now - startedMs < STALL_WATCH_MS -> watchStall(s, startedMs)
@@ -250,7 +306,7 @@ class CameraController(
         listener.onCameraNotice(
             "이 기기는 렌즈 $physicalId 고정을 허용하지 않아 자동 렌즈(줌 배율)로 대체합니다",
         )
-        preview = initialPreview
+        preview = basePreview
         try {
             createSession(camera, config, surface, stab, fpsRange, null)
         } catch (e: Exception) {
@@ -355,10 +411,10 @@ class CameraController(
         ranges.firstOrNull { it.lower == fps && it.upper == fps }?.let { return it }
         ranges.filter { it.upper == fps }.maxByOrNull { it.lower }?.let { return it }
         ranges.filter { it.upper >= fps }.minByOrNull { it.upper }?.let {
-            Log.w(TAG, "fps $fps 정확한 범위 없음, $it 사용")
+            DiagLog.w(TAG, "fps $fps 정확한 범위 없음, $it 사용")
             return it
         }
-        Log.w(TAG, "fps $fps 지원 범위 없음, 기본값 사용")
+        DiagLog.w(TAG, "fps $fps 지원 범위 없음, 기본값 사용")
         return ranges.maxByOrNull { it.upper } ?: Range(fps, fps)
     }
 
@@ -374,6 +430,7 @@ class CameraController(
         runCatching { device?.close() }
         session = null
         device = null
+        openedId = null
         requestBuilder = null
         fixedPhysicalId = null
         lastOis = Int.MIN_VALUE
@@ -395,19 +452,16 @@ class CameraController(
         /**
          * 요청(cameraId, physicalId)을 실제로 열 대상으로 바꾼다.
          * - physicalId 없음 → cameraId 그대로
-         * - physicalId가 cameraId(또는 다른 논리 카메라)에 속한 렌즈 → 그 논리 카메라 + 물리 렌즈 지정
-         * - physicalId 자체가 바로 열리는 카메라 → 그 카메라를 직접
+         * - physicalId가 cameraId에 속한 렌즈 → 그 논리 카메라 + 물리 렌즈 지정
+         * - 속하지 않음 → cameraId의 자동 렌즈. 폰을 바꿔 끼우면 PC에 저장된 렌즈 ID가 새 폰에서는
+         *   다른 카메라(예: 전면)의 ID일 수 있어서, 엉뚱한 카메라를 열지 않고 요청한 카메라를 자동 렌즈로 연다.
          */
         fun resolveTarget(manager: CameraManager, cameraId: String, physicalId: String?): CameraTarget {
             if (physicalId.isNullOrEmpty()) return CameraTarget(cameraId, null)
-            val openable = manager.cameraIdList.toList()
-            fun physicalsOf(id: String): Set<String> =
-                runCatching { manager.getCameraCharacteristics(id).physicalCameraIds }.getOrDefault(emptySet())
-
-            if (physicalId in physicalsOf(cameraId)) return CameraTarget(cameraId, physicalId)
-            openable.firstOrNull { physicalId in physicalsOf(it) }?.let { return CameraTarget(it, physicalId) }
-            if (physicalId in openable) return CameraTarget(physicalId, null)
-            throw IllegalArgumentException("렌즈 $physicalId 를 찾을 수 없습니다")
+            val physicals = runCatching { manager.getCameraCharacteristics(cameraId).physicalCameraIds }
+                .getOrDefault(emptySet())
+            return if (physicalId in physicals) CameraTarget(cameraId, physicalId)
+            else CameraTarget(cameraId, null, missingPhysicalId = physicalId)
         }
     }
 }

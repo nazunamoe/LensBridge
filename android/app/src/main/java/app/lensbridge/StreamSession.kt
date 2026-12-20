@@ -9,13 +9,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import android.view.Surface
-import java.io.BufferedOutputStream
-import java.io.DataOutputStream
 import java.io.IOException
-import java.io.OutputStream
+import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -44,6 +43,7 @@ class StreamSession(
     private var preview: Surface? = null
     private var lastGood: StreamConfig? = null
     private var pending: JSONObject? = null
+    private var openAttempt = 0
     private var changingFormat = false
     private var recovering = false
     private var closed = false
@@ -52,25 +52,49 @@ class StreamSession(
         fun onStateChanged(state: String)
     }
 
-    // 카메라 상태는 세션 핸들러에서만 변경하고 인코더 출력은 별도 락으로 보호한다.
-    private val videoLock = Any()
-    private val metaLock = Any()
+    // 카메라 상태는 세션 핸들러에서만 바꾼다. 소켓 쓰기는 채널마다 전용 스레드가 한다.
     private var control: ControlConnection? = null
-    private var videoSocket: LocalSocket? = null
-    private var videoOut: DataOutputStream? = null
-    private var videoNeedsKeyframe = true
-    private var metaSocket: LocalSocket? = null
-    private var metaOut: OutputStream? = null
+    private val videoSender = ChannelSender("video", VIDEO_QUEUE_BYTES, keyframeGated = true) {
+        encoder?.requestKeyframe()
+    }
+    private val metaSender = ChannelSender("meta", META_QUEUE_BYTES, keyframeGated = false)
 
+    @Volatile
     private var encoder: VideoEncoder? = null
     @Volatile
     private var camera: CameraController? = null
     private var current: StreamConfig? = null
-    private var thermalThrottled = false
 
-    /** 미리보기와 함께 출력하면 멈추는 렌즈("카메라ID/물리ID"). 이 렌즈에서는 미리보기 없이 송출한다. */
-    private val previewStalls = mutableSetOf<String>()
+    /** 인코더가 마지막으로 프레임을 내보낸 시각. 멈춤 감시에 쓴다. */
+    @Volatile
+    private var lastPacketMs = 0L
+
+    // 발열: 사용자가 정한 비트레이트에 발열 단계별 비율을 곱해 적용한다.
+    private var userBitrateKbps = 0
+    private var thermalFactor = 1.0
+    private var coolSinceMs = 0L
+    private val thermalThrottled get() = thermalFactor < 1.0
+
+    /**
+     * 미리보기와 함께 출력하면 멈추는 렌즈("카메라ID/물리ID"). 이 렌즈에서는 미리보기 없이 송출한다.
+     * 기기에 저장해 두어 앱을 다시 켜도 처음 고를 때 멈췄다가 다시 시작하는 일을 반복하지 않는다.
+     * (펌웨어가 바뀌면 다시 확인하도록 Build.FINGERPRINT별로 저장)
+     */
+    private val prefs = context.getSharedPreferences("lensbridge", Context.MODE_PRIVATE)
+    private val stallPrefKey = "previewStalls:" + Build.FINGERPRINT
+    private val previewStalls = prefs.getStringSet(stallPrefKey, emptySet())!!.toMutableSet()
     private fun lensKey(config: StreamConfig) = config.cameraId + "/" + (config.physicalCameraId ?: "")
+
+    /** PC가 getLogs로 밀린 로그를 받아 간 뒤부터 실시간 로그를 보낸다 (순서가 섞이지 않게). */
+    private var logsRequested = false
+
+    init {
+        DiagLog.listener = { line -> handler.post { if (logsRequested) send(logMessage(line)) } }
+        if (previewStalls.isNotEmpty()) DiagLog.i(TAG, "미리보기 없이 쓰는 렌즈(저장됨): $previewStalls")
+    }
+
+    private fun logMessage(line: DiagLog.Line) = JSONObject()
+        .put("type", "log").put("epoch", DiagLog.epoch).put("seq", line.seq).put("line", line.text)
 
     // ---------------------------------------------------------------- 채널 연결
 
@@ -80,7 +104,7 @@ class StreamSession(
             try {
                 if (closed || (needsControl && control == null)) socket.close() else attach(socket)
             } catch (e: IOException) {
-                Log.w(TAG, "채널 연결 실패", e)
+                DiagLog.w(TAG, "채널 연결 실패", e)
                 runCatching { socket.close() }
             }
         }
@@ -92,13 +116,15 @@ class StreamSession(
     }
 
     private fun connect(socket: LocalSocket) {
+        DiagLog.i(TAG, if (control != null) "새 PC 연결 (이전 연결은 끊음)" else "PC 연결")
         val old = control
         control = null
         old?.close()
         stopStream()
+        logsRequested = false
 
-        closeVideo()
-        closeMeta()
+        videoSender.detach()
+        metaSender.detach()
         lateinit var conn: ControlConnection
         conn = ControlConnection(socket, { msg ->
             handler.post {
@@ -109,10 +135,11 @@ class StreamSession(
         }) { ended ->
             handler.post {
                 if (control === ended) {
+                    DiagLog.i(TAG, "PC 연결 끊김 → 송출 정지")
                     control = null
                     stopStream()
-                    closeVideo()
-                    closeMeta()
+                    videoSender.detach()
+                    metaSender.detach()
                     events.onStateChanged("waiting")
                 }
             }
@@ -127,28 +154,12 @@ class StreamSession(
     }
 
     private fun connectVideo(socket: LocalSocket) {
-        closeVideo()
-        val out = DataOutputStream(BufferedOutputStream(socket.outputStream, 1 shl 16))
-        synchronized(videoLock) {
-            val config = encoder?.configData
-            videoSocket = socket
-            videoOut = out
-            videoNeedsKeyframe = true
-            if (config != null) writePacketLocked(0, Protocol.FLAG_CONFIG, config)
-        }
+        videoSender.attach(socket, encoder?.configData?.let { packet(0, Protocol.FLAG_CONFIG, it) })
         encoder?.requestKeyframe()
     }
 
     fun attachMeta(socket: LocalSocket) {
-        enqueue(socket, true, ::connectMeta)
-    }
-
-    private fun connectMeta(socket: LocalSocket) {
-        closeMeta()
-        synchronized(metaLock) {
-            metaSocket = socket
-            metaOut = BufferedOutputStream(socket.outputStream, 1 shl 14)
-        }
+        enqueue(socket, true) { metaSender.attach(it) }
     }
 
     // ---------------------------------------------------------------- control 메시지
@@ -162,6 +173,17 @@ class StreamSession(
                 send(JSONObject().put("type", "stopped"))
             }
             "requestKeyframe" -> encoder?.requestKeyframe()
+            // PC가 다시 붙으면 끊겨 있던 동안의 로그를 받아 가고, 그 뒤로는 실시간으로 받는다
+            "getLogs" -> {
+                val lines = DiagLog.since(msg.optLong("epoch", -1), msg.optLong("after", 0))
+                send(
+                    JSONObject().put("type", "logs").put("epoch", DiagLog.epoch).put(
+                        "lines",
+                        JSONArray(lines.map { JSONObject().put("seq", it.seq).put("line", it.text) }),
+                    ),
+                )
+                logsRequested = true
+            }
             "setZoom" -> changeZoom(msg.optDouble("zoom").toFloat())
             "setLens" -> {
                 val cfg = StreamConfig.fromJson(msg)
@@ -188,7 +210,9 @@ class StreamSession(
         handler.post {
             if (closed || preview === surface) return@post
             preview = surface
-            current?.let { openCamera(it) }
+            // 미리보기가 바뀔 때는 카메라를 닫았다 다시 연다. 열린 채 세션만 바꾸면 Galaxy(S25 Edge)에서
+            // 미리보기를 뗀 뒤 인코더로 빈 화면(초록 노이즈)이 나갔다.
+            current?.let { openCamera(it, reopen = true) }
         }
     }
 
@@ -197,7 +221,7 @@ class StreamSession(
         handler.post {
             if (closed || preview !== surface) return@post
             preview = null
-            current?.let { openCamera(it) }
+            current?.let { openCamera(it, reopen = true) } // setPreview와 같은 이유로 다시 연다
         }
     }
 
@@ -213,21 +237,32 @@ class StreamSession(
         handler.post { if (lens.value.ready) changeBitrate(kbps) }
     }
 
-    private fun changeBitrate(kbps: Int, thermal: Boolean = false) {
-        val cfg = current ?: return
-        when {
-            kbps !in 500..200_000 -> onCameraNotice("비트레이트 범위를 확인하세요")
-            thermalThrottled && kbps > cfg.bitrateKbps -> onCameraNotice("발열로 화질을 제한하고 있습니다")
-            encoder?.setBitrate(kbps) != true -> onCameraNotice("인코더가 화질 변경을 거부했습니다")
-            else -> {
-                if (thermal) thermalThrottled = true
-                current = cfg.copy(bitrateKbps = kbps)
-                lastGood = lastGood?.copy(bitrateKbps = kbps)
-                pending?.put("bitrateKbps", kbps)
-                lens.value = lens.value.copy(settings = current, throttled = thermalThrottled)
-                send(JSONObject().put("type", "notice").put("message", "비트레이트 ${kbps} kbps"))
-            }
+    /** 사용자(폰 화면·PC)가 정한 비트레이트. 발열 단계에 따라 낮춰 적용한다. */
+    private fun changeBitrate(kbps: Int) {
+        if (current == null) return
+        if (kbps !in 500..200_000) {
+            onCameraNotice("비트레이트 범위를 확인하세요")
+            return
         }
+        userBitrateKbps = kbps
+        applyBitrate(if (thermalThrottled) " (발열로 ${(thermalFactor * 100).roundToInt()}% 적용)" else "")
+    }
+
+    private fun applyBitrate(reason: String) {
+        val cfg = current ?: return
+        val kbps = (userBitrateKbps * thermalFactor).roundToInt().coerceAtLeast(500)
+        if (kbps != cfg.bitrateKbps) {
+            if (encoder?.setBitrate(kbps) != true) {
+                onCameraNotice("인코더가 화질 변경을 거부했습니다")
+                return
+            }
+            current = cfg.copy(bitrateKbps = kbps)
+            lastGood = lastGood?.copy(bitrateKbps = kbps)
+            pending?.put("bitrateKbps", kbps)
+        }
+        lens.value = lens.value.copy(settings = current, throttled = thermalThrottled)
+        DiagLog.i(TAG, "비트레이트 $kbps kbps$reason")
+        send(JSONObject().put("type", "notice").put("message", "비트레이트 $kbps kbps$reason"))
     }
 
     fun videoMode(width: Int, height: Int, fps: Int, expected: StreamConfig) {
@@ -250,10 +285,11 @@ class StreamSession(
         encoder?.let(::stopEncoderAfterCamera)
         encoder = null
         try {
-            synchronized(videoLock) { videoNeedsKeyframe = true }
+            videoSender.requireKeyframe()
             val enc = VideoEncoder(config, this)
             encoder = enc
             enc.start()
+            lastPacketMs = SystemClock.elapsedRealtime()
             openCamera(config)
         } catch (e: Exception) {
             onCameraError("영상 설정 실패: ${e.message}")
@@ -278,27 +314,38 @@ class StreamSession(
             return
         }
         recovering = false
+        DiagLog.i(TAG, "렌즈 변경 요청: ${lensKey(cfg)} → $id/${physical ?: ""}")
         openCamera(cfg.copy(cameraId = id, physicalCameraId = physical, zoom = zoom))
     }
 
     private fun startStream(config: StreamConfig) {
+        DiagLog.i(TAG, "송출 시작 요청: ${config.toJson()}")
         stopStream()
         try {
             val enc = VideoEncoder(config, this)
             encoder = enc
             enc.start()
-            synchronized(videoLock) { videoNeedsKeyframe = true }
-            thermalThrottled = false
+            videoSender.requireKeyframe()
+            userBitrateKbps = config.bitrateKbps
+            thermalFactor = 1.0
+            coolSinceMs = 0L
+            lastPacketMs = SystemClock.elapsedRealtime()
             openCamera(config)
+            handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
         } catch (e: Exception) {
             fail("시작 실패: ${e.message}")
         }
     }
 
-    private fun openCamera(config: StreamConfig) {
+    /**
+     * @param reopen true면 지금 카메라를 쓰지 않고 닫았다 다시 연다 (복구할 때).
+     * 같은 카메라 안에서 렌즈만 바뀌면 카메라를 연 채로 세션만 새로 만든다 (미리보기가 바뀔 때는 reopen).
+     * 카메라를 닫고 여는 것은 몇 초씩 걸리고 기기에 따라 멈추기도 해서 가능하면 피한다.
+     */
+    private fun openCamera(requested: StreamConfig, reopen: Boolean = false) {
         val enc = encoder ?: return
-        camera?.release()
-        camera = null
+        val old = camera
+        var config = requested
         current = config
         pending = null
         lens.value = LensState(id = config.cameraId, message = "카메라 전환 중…")
@@ -306,22 +353,41 @@ class StreamSession(
         try {
             val manager = context.getSystemService(CameraManager::class.java)
             val target = CameraController.resolveTarget(manager, config.cameraId, config.physicalCameraId)
+            target.missingPhysicalId?.let { missing ->
+                // PC에 저장된 렌즈가 이 기기에 없다 (다른 폰에서 고른 렌즈 등) → 자동 렌즈로
+                config = config.copy(physicalCameraId = null)
+                current = config
+                onCameraNotice("렌즈 $missing 이(가) 카메라 ${config.cameraId}에 없어 자동 렌즈로 엽니다. OBS에서 렌즈를 다시 골라 주세요")
+            }
             val chars = manager.getCameraCharacteristics(target.openId)
             val stab = ResolvedStabilization.resolve(chars, config.stabilization, config.oisWithEis)
             val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
             val noPreview = lensKey(config) in previewStalls
+            val view = preview.takeUnless { noPreview }
             lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
                 max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f,
                 previewOff = noPreview)
-            val camEvents = CameraEvents()
-            val cam = CameraController(context, camEvents, cameraHandler, preview.takeUnless { noPreview })
-            camEvents.owner = cam
-            camera = cam
+            val reuse = !reopen && old != null && old.canSwitchWithin(target)
+            val cam = if (reuse) {
+                old!!.switchLens(config, target, view)
+                old
+            } else {
+                old?.release()
+                camera = null
+                val camEvents = CameraEvents()
+                CameraController(context, camEvents, cameraHandler, view).also {
+                    camEvents.owner = it
+                    camera = it
+                    it.open(config, target, enc.inputSurface, stab)
+                }
+            }
+            DiagLog.i(TAG, (if (reuse) "렌즈 전환(카메라 유지, 세션만 교체)" else "카메라 열기") +
+                ": ${target.openId}/${target.physicalId ?: ""}, 미리보기 ${if (view != null) "있음" else "없음"}")
             pending = config.copy(stabilization = stab.effective).toJson()
                 .put("ois", stab.oisOn).put("encoder", enc.encoderName).put("openedCameraId", target.openId)
-            cam.open(config, target, enc.inputSurface, stab)
+            val attempt = ++openAttempt
             handler.postDelayed({
-                if (camera === cam && pending != null) onCameraError("첫 프레임 대기 시간 초과")
+                if (openAttempt == attempt && camera === cam && pending != null) onCameraError("첫 프레임 대기 시간 초과")
             }, FIRST_FRAME_TIMEOUT_MS) // 이전 카메라 닫기를 기다리는 시간까지 들어간다
         } catch (e: Exception) {
             onCameraError("카메라 시작 실패: ${e.message}")
@@ -335,6 +401,36 @@ class StreamSession(
     private fun stopEncoderAfterCamera(enc: VideoEncoder) {
         enc.detach()
         cameraHandler.post { enc.stop() }
+    }
+
+    /**
+     * 인코더 출력이 끊겼는지 1초마다 본다. 카메라가 열려 있는데(첫 프레임 대기 중이 아님)
+     * 몇 초 동안 프레임이 없으면 멈춘 것으로 보고 복구한다. 기기별로 카메라가 조용히 멈추는
+     * 경우(예: 미리보기 동시 출력)를 PC가 오래 기다리지 않게 한다.
+     */
+    private val watchdog: Runnable = object : Runnable {
+        override fun run() {
+            if (closed || current == null) return
+            val idle = SystemClock.elapsedRealtime() - lastPacketMs
+            if (pending == null && !changingFormat && encoder != null && idle > ENCODER_STALL_MS) {
+                lastPacketMs = SystemClock.elapsedRealtime() // 복구하는 동안 거듭 부르지 않게
+                recoverStalled("인코더 출력이 ${idle / 1000}초 동안 없음")
+            }
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    /** 멈춘 인코더는 입력 버퍼를 돌려주지 않아 카메라만 다시 열어서는 안 풀린다. 인코더째 새로 만든다. */
+    private fun recoverStalled(message: String) {
+        DiagLog.e(TAG, message)
+        val previous = lastGood ?: current
+        if (!recovering && previous != null) {
+            recovering = true
+            onCameraNotice("$message · 인코더와 카메라를 다시 시작합니다")
+            replaceEncoder(previous)
+        } else {
+            fail(message)
+        }
     }
 
     /** 카메라 콜백은 카메라 스레드에서 오므로 세션 스레드로 옮기고, 이미 바뀐 카메라의 늦은 콜백은 버린다. */
@@ -352,18 +448,20 @@ class StreamSession(
         override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
         override fun onPreviewStall() = onSession { this@StreamSession.handlePreviewStall() }
         override fun onFrameMeta(meta: JSONObject) {
-            if (camera === owner) this@StreamSession.onFrameMeta(meta) // metaLock으로 보호됨
+            if (camera === owner) this@StreamSession.onFrameMeta(meta)
         }
     }
 
     private fun fail(reason: String) {
+        DiagLog.e(TAG, "송출 실패: $reason")
         stopStream()
         lens.value = LensState(message = reason)
         send(JSONObject().put("type", "error").put("message", reason))
-        closeVideo()
+        videoSender.detach()
     }
 
     private fun stopStream() {
+        handler.removeCallbacks(watchdog)
         changingFormat = false
         lastGood = null
         pending = null
@@ -382,12 +480,13 @@ class StreamSession(
     fun shutdown() {
         handler.post {
             closed = true
+            DiagLog.listener = null
             val old = control
             control = null
             old?.close()
             stopStream()
-            closeVideo()
-            closeMeta()
+            videoSender.stop()
+            metaSender.stop()
             preview = null
             thread.quitSafely()
             cameraThread.quitSafely() // 줄 서 있는 카메라 닫기·인코더 정지는 마저 처리된다
@@ -397,45 +496,24 @@ class StreamSession(
     // ---------------------------------------------------------------- 인코더·카메라 콜백
 
     override fun onPacket(ptsUs: Long, flags: Long, data: ByteArray) {
-        synchronized(videoLock) {
-            if (videoOut == null) return
-            val isConfig = flags and Protocol.FLAG_CONFIG != 0L
-            val isKey = flags and Protocol.FLAG_KEYFRAME != 0L
-            if (!isConfig && videoNeedsKeyframe) {
-                if (!isKey) return // 새로 붙은 클라이언트는 키프레임부터 받는다
-                videoNeedsKeyframe = false
-            }
-            writePacketLocked(ptsUs, flags, data)
-        }
+        lastPacketMs = SystemClock.elapsedRealtime()
+        videoSender.offer(
+            packet(ptsUs, flags, data),
+            key = flags and Protocol.FLAG_KEYFRAME != 0L,
+            keep = flags and Protocol.FLAG_CONFIG != 0L,
+        )
     }
 
-    private fun writePacketLocked(ptsUs: Long, flags: Long, data: ByteArray) {
-        val out = videoOut ?: return
-        try {
-            out.writeLong((ptsUs and Protocol.PTS_MASK) or flags)
-            out.writeInt(data.size)
-            out.write(data)
-            out.flush()
-        } catch (e: IOException) {
-            Log.i(TAG, "video 채널 끊김: ${e.message}")
-            videoOut = null
-            runCatching { videoSocket?.close() }
-            videoSocket = null
-        }
-    }
+    /** 12바이트 헤더(pts|flags, 크기) + 본문을 한 덩어리로 (전송 스레드가 한 번에 쓴다). */
+    private fun packet(ptsUs: Long, flags: Long, data: ByteArray): ByteArray =
+        ByteBuffer.allocate(12 + data.size)
+            .putLong((ptsUs and Protocol.PTS_MASK) or flags)
+            .putInt(data.size)
+            .put(data)
+            .array()
 
     override fun onFrameMeta(meta: JSONObject) {
-        synchronized(metaLock) {
-            val out = metaOut ?: return
-            try {
-                out.write((meta.toString() + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
-            } catch (e: IOException) {
-                metaOut = null
-                runCatching { metaSocket?.close() }
-                metaSocket = null
-            }
-        }
+        metaSender.offer((meta.toString() + "\n").toByteArray(Charsets.UTF_8))
     }
 
     override fun onStabilizationApplied(ois: Boolean, videoMode: String) {
@@ -456,6 +534,7 @@ class StreamSession(
             applied.put("physicalCameraId", fixed ?: JSONObject.NULL).put("zoom", state.zoom.toDouble())
             send(JSONObject().put("type", "started").put("applied", applied))
             pending = null
+            lastPacketMs = SystemClock.elapsedRealtime()
             encoder?.requestKeyframe()
             events.onStateChanged("streaming")
         }
@@ -466,22 +545,25 @@ class StreamSession(
     private fun handlePreviewStall() {
         val cfg = current ?: return
         if (!previewStalls.add(lensKey(cfg))) return
+        prefs.edit().putStringSet(stallPrefKey, previewStalls.toSet()).apply()
+        DiagLog.w(TAG, "렌즈 ${lensKey(cfg)}: 미리보기 동시 출력 시 멈춤 → 미리보기 없이 다시 시작 (기기에 저장)")
         send(JSONObject().put("type", "notice").put("message", PREVIEW_OFF_MESSAGE))
         replaceEncoder(cfg)
     }
 
     override fun onCameraNotice(message: String) {
         lens.value = lens.value.copy(message = message)
-        Log.i(TAG, message)
+        DiagLog.i(TAG, message)
         send(JSONObject().put("type", "notice").put("message", message))
     }
 
     override fun onCameraError(message: String) {
-        Log.e(TAG, message)
+        DiagLog.e(TAG, message)
         val previous = lastGood
         if (!recovering && previous != null) {
             recovering = true
-            if (changingFormat) replaceEncoder(previous) else openCamera(previous)
+            // 복구는 카메라를 닫았다 다시 연다 (지금 카메라가 이상한 상태일 수 있으므로)
+            if (changingFormat) replaceEncoder(previous) else openCamera(previous, reopen = true)
             if (current != null) onCameraNotice("$message · 이전 설정 복구 시도")
         } else {
             fail(message)
@@ -490,16 +572,13 @@ class StreamSession(
 
     // ---------------------------------------------------------------- 상태·발열
 
-    /** StreamService가 주기적으로 부른다. 발열이 MODERATE 이상이면 비트레이트를 30% 낮춘다. */
+    /** StreamService가 5초마다 부른다. */
     fun reportStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
         handler.post { if (!closed) updateStatus(thermalStatus, batteryPercent, charging) }
     }
 
     private fun updateStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
-        val cfg = current
-        if (cfg != null && !thermalThrottled && thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
-            changeBitrate((cfg.bitrateKbps * 0.7).toInt().coerceAtLeast(500), thermal = true)
-        }
+        if (current != null && userBitrateKbps > 0) updateThermal(thermalStatus)
         send(
             JSONObject()
                 .put("type", "status")
@@ -511,27 +590,50 @@ class StreamSession(
         )
     }
 
-    private fun closeVideo() {
-        synchronized(videoLock) {
-            runCatching { videoOut?.close() }
-            runCatching { videoSocket?.close() }
-            videoOut = null
-            videoSocket = null
+    /**
+     * 발열 단계가 오르면 바로 비트레이트를 낮추고(MODERATE 70%, SEVERE 50%, CRITICAL 이상 35%),
+     * 내려간 상태가 1분 이어지면 한 단계씩 되돌린다 (오르내림을 반복하지 않게).
+     */
+    private fun updateThermal(status: Int) {
+        val target = when {
+            status >= PowerManager.THERMAL_STATUS_CRITICAL -> 0.35
+            status >= PowerManager.THERMAL_STATUS_SEVERE -> 0.5
+            status >= PowerManager.THERMAL_STATUS_MODERATE -> 0.7
+            else -> 1.0
         }
-    }
-
-    private fun closeMeta() {
-        synchronized(metaLock) {
-            runCatching { metaOut?.close() }
-            runCatching { metaSocket?.close() }
-            metaOut = null
-            metaSocket = null
+        val now = SystemClock.elapsedRealtime()
+        when {
+            target < thermalFactor -> {
+                thermalFactor = target
+                coolSinceMs = 0L
+                applyBitrate(" (발열 단계 $status: ${(target * 100).roundToInt()}%로 낮춤)")
+            }
+            target > thermalFactor -> {
+                if (coolSinceMs == 0L) {
+                    coolSinceMs = now
+                } else if (now - coolSinceMs >= THERMAL_RECOVER_MS) {
+                    thermalFactor = THERMAL_STEPS.first { it > thermalFactor }.coerceAtMost(target)
+                    coolSinceMs = now
+                    applyBitrate(
+                        if (thermalFactor >= 1.0) " (온도가 내려가 원래대로)"
+                        else " (온도가 내려가 ${(thermalFactor * 100).roundToInt()}%로 올림)",
+                    )
+                }
+            }
+            else -> coolSinceMs = 0L
         }
     }
 
     companion object {
         private const val TAG = "LB.Session"
         private const val FIRST_FRAME_TIMEOUT_MS = 10_000L
+        private const val WATCHDOG_INTERVAL_MS = 1_000L
+        private const val ENCODER_STALL_MS = 4_000L
+        private const val THERMAL_RECOVER_MS = 60_000L
+        private val THERMAL_STEPS = listOf(0.35, 0.5, 0.7, 1.0)
+        /** 영상 대기열: 30Mbps 기준 약 0.8초. 넘으면 버리고 다음 키프레임부터 (지연이 쌓이지 않게). */
+        private const val VIDEO_QUEUE_BYTES = 3 * 1024 * 1024
+        private const val META_QUEUE_BYTES = 256 * 1024
         private const val PREVIEW_OFF_MESSAGE = "이 렌즈는 미리보기와 함께 쓰면 영상이 멈춰서 폰 미리보기를 끄고 송출합니다"
     }
 }

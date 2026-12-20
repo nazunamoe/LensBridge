@@ -21,6 +21,7 @@ HEADER = struct.Struct(">QI")
 CAPS = {
     "type": "capabilities", "protocol": 1, "liveLens": True,
     "device": {"manufacturer": "Fake", "model": "LensBridge-Sim", "sdk": 35, "release": "15"},
+    "app": {"versionName": "0.1.0-fake", "versionCode": 1, "logEpoch": 0},
     "cameras": [
         {"id": "0", "facing": "back", "logical": True, "physicalIds": ["2", "3"], "ois": True,
          "videoStabilization": ["off", "on", "preview"], "fpsRanges": [[15, 30], [30, 30], [60, 60]],
@@ -53,6 +54,16 @@ class Device:
         self.config: dict | None = None
         self.fixed: str | None = None
         self.streaming = threading.Event()
+        self.epoch = int(time.time() * 1000)
+        self.logs: list[tuple[int, str]] = []
+        self.logs_live = False
+
+    def log(self, text: str) -> None:
+        """폰 앱의 DiagLog 흉내: 줄 번호를 붙여 두고, getLogs 뒤로는 바로 보낸다."""
+        seq = (self.logs[-1][0] if self.logs else 0) + 1
+        self.logs = (self.logs + [(seq, text)])[-300:]
+        if self.logs_live:
+            self.send_control({"type": "log", "epoch": self.epoch, "seq": seq, "line": text})
 
     def send_lens(self, zoom: float) -> None:
         """논리 카메라 흉내: 0.6~1 미만은 광각(2), 1~3 미만은 메인(0의 기본), 3 이상은 망원(3)."""
@@ -71,6 +82,7 @@ class Device:
     def handle_control(self, sock: socket.socket) -> None:
         with self.lock:
             self.control = sock
+            self.logs_live = False
         buf = b""
         while True:
             chunk = sock.recv(65536)
@@ -84,7 +96,13 @@ class Device:
                 msg = json.loads(line)
                 t = msg.get("type")
                 if t == "hello":
-                    self.send_control(CAPS)
+                    self.send_control({**CAPS, "app": {**CAPS["app"], "logEpoch": self.epoch}})
+                    self.log("PC 연결")
+                elif t == "getLogs":
+                    after = msg.get("after", 0) if msg.get("epoch") == self.epoch else 0
+                    lines = [{"seq": s, "line": l} for s, l in self.logs if s > after]
+                    self.send_control({"type": "logs", "epoch": self.epoch, "lines": lines})
+                    self.logs_live = True
                 elif t == "start":
                     self.config = msg
                     stab = msg.get("stabilization", "preview")
@@ -101,6 +119,7 @@ class Device:
                     self.send_lens(float(msg.get("zoom") or 1.0))
                     self.streaming.set()
                 elif t == "setLens" and self.config:
+                    self.log(f"렌즈 변경 요청: {msg.get('cameraId')}/{msg.get('physicalCameraId') or ''}")
                     self.config.update(msg)
                     self.fixed = msg.get("physicalCameraId") or None
                     self.send_lens(float(msg.get("zoom") or 1.0))
