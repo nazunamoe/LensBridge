@@ -47,6 +47,7 @@ class CameraController(
     }
 
     private var preview = initialPreview
+    @Volatile
     private var closed = false
     private val executor = Executor { handler.post(it) }
 
@@ -65,8 +66,23 @@ class CameraController(
     private var lastActivePhysical: String? = null
     private var lastZoom = Float.NaN
 
-    @SuppressLint("MissingPermission") // 권한은 MainActivity에서 받은 뒤에만 서비스가 시작된다
+    /**
+     * openCamera는 카메라 서비스가 이전 카메라를 다 닫을 때까지 호출 스레드를 붙잡을 수 있어서
+     * 이 컨트롤러의 handler(카메라 전용 스레드)에서 연다. 호출한 쪽은 바로 돌아간다.
+     */
     fun open(config: StreamConfig, target: CameraTarget, surface: Surface, stab: ResolvedStabilization) {
+        handler.post {
+            if (closed) return@post
+            try {
+                openNow(config, target, surface, stab)
+            } catch (e: Exception) {
+                if (!closed) listener.onCameraError("카메라 열기 실패: ${e.message}")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission") // 권한은 MainActivity에서 받은 뒤에만 서비스가 시작된다
+    private fun openNow(config: StreamConfig, target: CameraTarget, surface: Surface, stab: ResolvedStabilization) {
         val manager = context.getSystemService(CameraManager::class.java)
         val chars = manager.getCameraCharacteristics(target.openId)
         val fpsRange = pickFpsRange(chars, config.fps)
@@ -316,8 +332,13 @@ class CameraController(
         return ranges.maxByOrNull { it.upper } ?: Range(fps, fps)
     }
 
+    /** 바로 닫힘 상태로 표시하고, 실제 닫기(카메라 서비스 응답을 기다림)는 카메라 스레드에서 한다. */
     fun close() {
         closed = true
+        handler.post(::closeNow)
+    }
+
+    private fun closeNow() {
         runCatching { session?.stopRepeating() }
         runCatching { session?.close() }
         runCatching { device?.close() }

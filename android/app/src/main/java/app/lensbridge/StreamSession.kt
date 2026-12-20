@@ -36,6 +36,10 @@ class StreamSession(
     val lens = MutableStateFlow(LensState())
     private val thread = HandlerThread("lb-session").apply { start() }
     private val handler = Handler(thread.looper)
+    // 카메라 열기·닫기는 카메라 서비스 응답을 기다리며 몇 초씩 막힐 수 있어 세션 스레드와 분리한다.
+    // 한 스레드에서 순서대로 처리하므로 이전 카메라가 다 닫힌 뒤에 다음 카메라가 열린다.
+    private val cameraThread = HandlerThread("lb-camera").apply { start() }
+    private val cameraHandler = Handler(cameraThread.looper)
     private var preview: Surface? = null
     private var lastGood: StreamConfig? = null
     private var pending: JSONObject? = null
@@ -58,6 +62,7 @@ class StreamSession(
     private var metaOut: OutputStream? = null
 
     private var encoder: VideoEncoder? = null
+    @Volatile
     private var camera: CameraController? = null
     private var current: StreamConfig? = null
     private var thermalThrottled = false
@@ -237,7 +242,7 @@ class StreamSession(
         camera?.release()
         camera = null
         pending = null
-        encoder?.stop()
+        encoder?.let(::stopEncoderAfterCamera)
         encoder = null
         try {
             synchronized(videoLock) { videoNeedsKeyframe = true }
@@ -301,16 +306,45 @@ class StreamSession(
             val range = if (Build.VERSION.SDK_INT >= 30) chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
             lens.value = LensState(id = target.openId, settings = config, min = range?.lower ?: 1f,
                 max = range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
-            val cam = CameraController(context, this, handler, preview)
+            val camEvents = CameraEvents()
+            val cam = CameraController(context, camEvents, cameraHandler, preview)
+            camEvents.owner = cam
             camera = cam
             pending = config.copy(stabilization = stab.effective).toJson()
                 .put("ois", stab.oisOn).put("encoder", enc.encoderName).put("openedCameraId", target.openId)
             cam.open(config, target, enc.inputSurface, stab)
             handler.postDelayed({
                 if (camera === cam && pending != null) onCameraError("첫 프레임 대기 시간 초과")
-            }, 3500)
+            }, FIRST_FRAME_TIMEOUT_MS) // 이전 카메라 닫기를 기다리는 시간까지 들어간다
         } catch (e: Exception) {
             onCameraError("카메라 시작 실패: ${e.message}")
+        }
+    }
+
+    /**
+     * 카메라를 먼저 닫아야 인코더 Surface가 사라질 때 오류가 안 난다. 카메라 닫기는 카메라 스레드에
+     * 줄 서 있으므로 그 뒤에 인코더를 멈춘다. 그 사이 나오는 옛 인코더 출력은 바로 버린다.
+     */
+    private fun stopEncoderAfterCamera(enc: VideoEncoder) {
+        enc.detach()
+        cameraHandler.post { enc.stop() }
+    }
+
+    /** 카메라 콜백은 카메라 스레드에서 오므로 세션 스레드로 옮기고, 이미 바뀐 카메라의 늦은 콜백은 버린다. */
+    private inner class CameraEvents : CameraController.Listener {
+        var owner: CameraController? = null
+
+        private fun onSession(block: () -> Unit) {
+            handler.post { if (!closed && owner != null && camera === owner) block() }
+        }
+
+        override fun onStabilizationApplied(ois: Boolean, videoMode: String) =
+            onSession { this@StreamSession.onStabilizationApplied(ois, videoMode) }
+        override fun onLensChanged(info: JSONObject) = onSession { this@StreamSession.onLensChanged(info) }
+        override fun onCameraNotice(message: String) = onSession { this@StreamSession.onCameraNotice(message) }
+        override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
+        override fun onFrameMeta(meta: JSONObject) {
+            if (camera === owner) this@StreamSession.onFrameMeta(meta) // metaLock으로 보호됨
         }
     }
 
@@ -332,9 +366,8 @@ class StreamSession(
         camera = null
         encoder = null
         current = null
-        // 카메라를 먼저 닫아야 인코더 Surface가 사라질 때 오류가 안 난다
         cam?.release()
-        enc?.stop()
+        enc?.let(::stopEncoderAfterCamera)
         if (!closed && (cam != null || enc != null)) events.onStateChanged(if (control != null) "connected" else "waiting")
     }
 
@@ -349,6 +382,7 @@ class StreamSession(
             closeMeta()
             preview = null
             thread.quitSafely()
+            cameraThread.quitSafely() // 줄 서 있는 카메라 닫기·인코더 정지는 마저 처리된다
         }
     }
 
@@ -481,5 +515,6 @@ class StreamSession(
 
     companion object {
         private const val TAG = "LB.Session"
+        private const val FIRST_FRAME_TIMEOUT_MS = 10_000L
     }
 }

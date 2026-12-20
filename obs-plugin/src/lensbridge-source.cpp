@@ -331,7 +331,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		const bool hevc = s.codec != "h264";
 		if (video_.connect("127.0.0.1", uint16_t(s.port), 2000) && video_.send_all(&kChannelVideo, 1) &&
 		    decoder_.open(hevc)) {
-			video_.set_recv_timeout(8500);
+			video_.set_recv_timeout(20000); // 렌즈 전환 중 카메라를 닫고 여는 동안 영상이 몇 초 끊길 수 있다
 			ts_anchored_ = false;
 
 			LB_LOG(LOG_INFO, "스트림 수신 시작 (%s %dx%d@%d, 안정화 %s)", s.codec.c_str(), s.width,

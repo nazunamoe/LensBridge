@@ -17,7 +17,22 @@ android {
         versionName = "0.1.0"
     }
 
+    // 디버그 서명 키를 저장소에 고정한다. CI 러너마다 새 키가 만들어지면 서명이 달라져
+    // 폰에서 앱을 지우지 않고는 업데이트할 수 없기 때문이다. (디버그 전용 키, 배포용 아님)
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storeType = "pkcs12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }

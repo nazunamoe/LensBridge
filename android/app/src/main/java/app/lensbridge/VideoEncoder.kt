@@ -33,6 +33,14 @@ class VideoEncoder(
 
     @Volatile
     private var running = false
+
+    /** detach() 뒤로는 출력을 sink에 넘기지 않는다 (교체된 인코더의 남은 출력이 새 스트림에 섞이지 않게). */
+    @Volatile
+    private var detached = false
+
+    fun detach() {
+        detached = true
+    }
     private var drainThread: Thread? = null
 
     var encoderName: String = ""
@@ -118,7 +126,7 @@ class VideoEncoder(
                 when {
                     index >= 0 -> {
                         val buffer = codec.getOutputBuffer(index)
-                        if (buffer != null && info.size > 0) emit(buffer, info)
+                        if (buffer != null && info.size > 0 && !detached) emit(buffer, info)
                         codec.releaseOutputBuffer(index, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                     }
@@ -126,7 +134,7 @@ class VideoEncoder(
                         // 대부분 CODEC_CONFIG 버퍼로도 오지만, csd로만 주는 인코더 대비
                         if (configData == null) configFromFormat(codec.outputFormat)?.let {
                             configData = it
-                            sink.onPacket(0, Protocol.FLAG_CONFIG, it)
+                            if (!detached) sink.onPacket(0, Protocol.FLAG_CONFIG, it)
                         }
                     }
                 }
