@@ -3,7 +3,6 @@ package app.lensbridge
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import android.util.Log
 import java.io.IOException
 
 /**
@@ -22,7 +21,7 @@ class StreamServer(private val session: StreamSession) {
         server = LocalServerSocket(Protocol.SOCKET_NAME)
         running = true
         acceptThread = Thread(::acceptLoop, "lb-accept").apply { start() }
-        Log.i(TAG, "localabstract:${Protocol.SOCKET_NAME} 대기 중")
+        DiagLog.i(TAG, "localabstract:${Protocol.SOCKET_NAME} 대기 중")
     }
 
     private fun acceptLoop() {
@@ -30,7 +29,7 @@ class StreamServer(private val session: StreamSession) {
             val socket = try {
                 server?.accept() ?: break
             } catch (e: IOException) {
-                if (running) Log.w(TAG, "accept 실패", e)
+                if (running) DiagLog.w(TAG, "accept 실패", e)
                 break
             }
             if (!running) {
@@ -52,7 +51,7 @@ class StreamServer(private val session: StreamSession) {
             Protocol.CH_VIDEO -> session.attachVideo(socket)
             Protocol.CH_META -> session.attachMeta(socket)
             else -> {
-                Log.w(TAG, "알 수 없는 채널 바이트: $channel")
+                DiagLog.w(TAG, "알 수 없는 채널 바이트: $channel")
                 runCatching { socket.close() }
             }
         }

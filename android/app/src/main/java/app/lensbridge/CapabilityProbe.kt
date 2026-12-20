@@ -46,8 +46,18 @@ class CapabilityProbe(private val context: Context) {
                 .put("model", Build.MODEL)
                 .put("sdk", Build.VERSION.SDK_INT)
                 .put("release", Build.VERSION.RELEASE))
+            .put("app", appInfo())
             .put("cameras", cameras)
             .put("encoders", describeEncoders())
+    }
+
+    /** 폰에 깔린 앱이 어느 빌드인지 OBS 로그에 남기기 위해 (CI 빌드는 versionCode=실행 번호, versionName에 커밋). */
+    private fun appInfo(): JSONObject {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        return JSONObject()
+            .put("versionName", info.versionName ?: "")
+            .put("versionCode", info.longVersionCode)
+            .put("logEpoch", DiagLog.epoch)
     }
 
     private fun describeCamera(id: String, c: CameraCharacteristics, physicalOf: String?): JSONObject {
