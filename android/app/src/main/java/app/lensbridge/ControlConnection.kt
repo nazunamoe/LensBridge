@@ -53,7 +53,7 @@ class ControlConnection(
             val c = reader.read()
             if (c < 0) return if (sb.isEmpty()) null else sb.toString()
             if (c == '\n'.code) return sb.toString().trimEnd('\r')
-            if (sb.length >= MAX_LINE) throw IOException("control 줄이 너무 깁니다 ($MAX_LINE자 초과)")
+            if (sb.length >= MAX_LINE) throw IOException("control 줄이 너무 깁니다 (${MAX_LINE}자 초과)")
             sb.append(c.toChar())
         }
     }
