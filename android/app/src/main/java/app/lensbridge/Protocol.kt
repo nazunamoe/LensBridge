@@ -7,10 +7,10 @@ object Protocol {
     const val VERSION = 1
     const val SOCKET_NAME = "lensbridge"
 
-    const val CH_CONTROL = 'C'.code
-    const val CH_VIDEO = 'V'.code
-    const val CH_META = 'M'.code
-    const val CH_AUDIO = 'A'.code
+    const val CH_CONTROL = 0x43 // 'C'
+    const val CH_VIDEO = 0x56 // 'V'
+    const val CH_META = 0x4D // 'M'
+    const val CH_AUDIO = 0x41 // 'A'
 
     const val FLAG_CONFIG = 1L shl 63
     const val FLAG_KEYFRAME = 1L shl 62
