@@ -474,10 +474,26 @@ class MainActivity : Activity() {
         val session = StreamService.active.value ?: return
         val state = session.lens.value
         val cfg = state.settings ?: return
-        val levels = (listOf(5, 10, 15, 20, 30, 40, 60, 80, 100).map { it * 1000 } + cfg.bitrateKbps)
+        val recommended = recommendedBitrateKbps(cfg)
+        val levels = (listOf(5, 10, 15, 20, 30, 40, 60, 80, 100).map { it * 1000 } + cfg.bitrateKbps + recommended)
             .distinct().sorted().filter { !state.throttled || it <= cfg.bitrateKbps }
-        choices("전송 화질 · 목표 비트레이트", levels.map { bitrateLabel(it) },
+        val labels = levels.map { if (it == recommended) "${bitrateLabel(it)}  · 추천" else bitrateLabel(it) }
+        val codec = if (cfg.isHevc) "HEVC" else "H.264"
+        choices("전송 화질 · 추천 ${bitrateLabel(recommended)} (${sizeName(cfg.height)} ${cfg.fps}fps $codec)", labels,
             levels.indexOf(cfg.bitrateKbps)) { session.quality(levels[it]) }
+    }
+
+    /**
+     * 지금 해상도·FPS·코덱에서 USB 송출에 알맞은 비트레이트. 1080p30 H.264 = 15 Mbps를 기준으로
+     * 화소 수는 0.75제곱, FPS는 0.7제곱으로 늘린다 (해상도·프레임이 늘어도 프레임 사이 중복이 커서
+     * 필요한 비트가 비례해서 늘지는 않는다). HEVC는 같은 화질에 약 30% 적게 든다. 5 Mbps 단위로 맞춘다.
+     * 예 (H.264): 1080p30 15, 1080p60 25, 1440p60 35, 4K30 40, 4K60 70 Mbps. HEVC 1080p60 15, 4K60 50.
+     */
+    private fun recommendedBitrateKbps(cfg: StreamConfig): Int {
+        val pixels = cfg.width.toDouble() * cfg.height / (1920.0 * 1080.0)
+        val fps = cfg.fps.coerceAtLeast(15) / 30.0
+        val mbps = 15.0 * Math.pow(pixels, 0.75) * Math.pow(fps, 0.7) * (if (cfg.isHevc) 0.7 else 1.0)
+        return ((mbps / 5).roundToInt() * 5).coerceIn(5, 100) * 1000
     }
 
     private fun showModes(fpsOnly: Boolean) {
