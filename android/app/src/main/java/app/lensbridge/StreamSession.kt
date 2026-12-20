@@ -349,7 +349,7 @@ class StreamSession(
         override fun onLensChanged(info: JSONObject) = onSession { this@StreamSession.onLensChanged(info) }
         override fun onCameraNotice(message: String) = onSession { this@StreamSession.onCameraNotice(message) }
         override fun onCameraError(message: String) = onSession { this@StreamSession.onCameraError(message) }
-        override fun onPreviewStall() = onSession { this@StreamSession.onPreviewStall() }
+        override fun onPreviewStall() = onSession { this@StreamSession.handlePreviewStall() }
         override fun onFrameMeta(meta: JSONObject) {
             if (camera === owner) this@StreamSession.onFrameMeta(meta) // metaLock으로 보호됨
         }
@@ -462,7 +462,7 @@ class StreamSession(
     }
 
     /** 멈춘 인코더는 입력 버퍼를 돌려주지 않으므로 인코더째 새로 만들고, 이 렌즈는 미리보기 없이 연다. */
-    private fun onPreviewStall() {
+    private fun handlePreviewStall() {
         val cfg = current ?: return
         if (!previewStalls.add(lensKey(cfg))) return
         send(JSONObject().put("type", "notice").put("message", PREVIEW_OFF_MESSAGE))
