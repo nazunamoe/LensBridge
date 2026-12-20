@@ -1,5 +1,8 @@
 # LensBridge
 
+[![Android](https://github.com/nazunamoe/LensBridge/actions/workflows/android.yml/badge.svg)](https://github.com/nazunamoe/LensBridge/actions/workflows/android.yml)
+[![OBS plugin & tools](https://github.com/nazunamoe/LensBridge/actions/workflows/obs-plugin.yml/badge.svg)](https://github.com/nazunamoe/LensBridge/actions/workflows/obs-plugin.yml)
+
 안드로이드 폰 카메라를 **USB 디버깅(ADB)** 으로 OBS에 연결하는 개인용 카메라 앱.
 DroidCam이 쓰지 않는 **OIS / EIS(손떨림 보정)** 를 켜고, 폰 하드웨어 인코더로 만든
 고비트레이트 HEVC 영상을 OBS 소스로 바로 가져오는 것이 목표다.
@@ -35,9 +38,20 @@ LensBridge/
 기기가 지원하지 않는 모드는 자동으로 한 단계 낮춰 적용하고, 실제 적용 결과(`CaptureResult`)를
 제어 채널로 PC에 알려 준다.
 
+## 빌드 결과 받기 (GitHub Actions)
+
+`main`에 push하면 자동으로 빌드된다. **Actions 탭 → 최신 실행 → Artifacts** 에서 받는다.
+
+| 워크플로 | 산출물 | 내용 |
+| --- | --- | --- |
+| Android | `LensBridge-debug-apk` | 폰에 바로 설치할 디버그 APK, `lint-report` |
+| OBS plugin & tools | `lensbridge-obs-plugin-linux` | Linux용 `lensbridge.so` + 로케일 (프로토콜 테스트·가짜 기기 E2E 통과 후) |
+
+Windows용 플러그인(.dll) 빌드는 아직 없다 (TODO).
+
 ## 빠른 시작 (Phase 0 검증)
 
-1. `android/` 를 Android Studio로 열어 폰에 설치하고, 앱을 한 번 실행해 카메라 권한을 허용한다.
+1. Actions의 `LensBridge-debug-apk` 를 받아 설치하거나(`adb install app-debug.apk`) `android/` 를 Android Studio로 열어 설치하고, 앱을 한 번 실행해 카메라 권한을 허용한다.
 2. PC에 platform-tools(adb)와 Python 3를 준비한다.
 3. 폰을 USB로 연결하고 USB 디버깅을 켠 뒤:
 
