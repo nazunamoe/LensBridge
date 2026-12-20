@@ -656,7 +656,15 @@ obs_properties_t *LensBridgeSource::properties()
 				label += std::string(" · ") + T("Camera.Physical");
 			else if (obs_data_get_bool(c, "logical"))
 				label += std::string(" · ") + T("Camera.Logical");
-			if (obs_data_has_user_value(c, "focalLength")) {
+			if (obs_data_has_user_value(c, "fovH") && obs_data_has_user_value(c, "focal35")) {
+				// "초광각 · 화각 106° · 15mm 환산" (폰이 초점거리·센서 크기로 계산해 보낸다)
+				const long long eq = obs_data_get_int(c, "focal35");
+				const char *kind = eq < 20 ? T("Lens.UltraWide") : eq <= 35 ? T("Lens.Main") : T("Lens.Tele");
+				char f[160];
+				snprintf(f, sizeof(f), " · %s · %s %.0f° · %lld%s", kind, T("Lens.Fov"),
+					 obs_data_get_double(c, "fovH"), eq, T("Lens.Equiv"));
+				label += f;
+			} else if (obs_data_has_user_value(c, "focalLength")) {
 				char f[32];
 				snprintf(f, sizeof(f), " · f%.1fmm", obs_data_get_double(c, "focalLength"));
 				label += f;

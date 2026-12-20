@@ -92,6 +92,7 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
   "zoomRange": [0.6, 10.0], "zoomMin": 0.6, "zoomMax": 10.0,
   "timestampSource": "realtime",
   "focalLengths": [6.7], "focalLength": 6.7,
+  "fovH": 84.5, "focal35": 24,   // 16:9 영상 가로 화각(°), 35mm 환산 초점거리 (센서 크기를 알 때만)
   "oisSamples": false
 }
 ```

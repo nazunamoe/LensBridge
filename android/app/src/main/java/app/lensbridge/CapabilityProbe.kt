@@ -11,6 +11,9 @@ import android.media.MediaFormat
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.atan
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * 카메라·인코더가 실제로 무엇을 지원하는지 모아 capabilities 메시지를 만든다.
@@ -107,6 +110,16 @@ class CapabilityProbe(private val context: Context) {
         c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.let { f ->
             o.put("focalLengths", JSONArray(f.map { it.toDouble() }))
             f.firstOrNull()?.let { o.put("focalLength", it.toDouble()) }
+            // 화각: 16:9 영상은 4:3 센서의 가로 폭을 그대로 쓰므로 가로 화각이 영상 화각이다.
+            // 35mm 환산: 풀프레임 대각선(43.27mm) 대비 센서 대각선 비율.
+            val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val focal = f.firstOrNull()
+            if (size != null && focal != null && focal > 0f && size.width > 0f) {
+                val fovH = Math.toDegrees(2 * atan(size.width / (2.0 * focal)))
+                val diagonal = hypot(size.width.toDouble(), size.height.toDouble())
+                o.put("fovH", (fovH * 10).roundToInt() / 10.0)
+                o.put("focal35", (focal * 43.27 / diagonal).roundToInt())
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

@@ -32,6 +32,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * 카메라 미리보기와 송출 설정 오버레이.
@@ -354,6 +355,20 @@ class MainActivity : Activity() {
         }
     }
 
+    /** " · 초광각 · 화각 106° · 15mm 환산". 화각을 모르면 초점거리만. */
+    private fun fovLabel(c: JSONObject): String {
+        if (!c.has("fovH") || !c.has("focal35")) {
+            return if (c.has("focalLength")) " · %.1f mm".format(c.getDouble("focalLength")) else ""
+        }
+        val eq = c.getInt("focal35")
+        val kind = when {
+            eq < 20 -> "초광각"
+            eq <= 35 -> "기본"
+            else -> "망원"
+        }
+        return " · $kind · 화각 %.0f° · ${eq}mm 환산".format(c.getDouble("fovH"))
+    }
+
     private fun showLenses() {
         val session = StreamService.active.value ?: return
         scope.launch {
@@ -373,8 +388,7 @@ class MainActivity : Activity() {
                     else -> "외부"
                 }
                 val kind = if (c.has("physicalOf")) "고정" else "자동"
-                val focal = if (c.has("focalLength")) " · %.1f mm".format(c.getDouble("focalLength")) else ""
-                "$direction ${c.getString("id")} · $kind$focal"
+                "$direction ${c.getString("id")} · $kind${fovLabel(c)}"
             }
             val state = session.lens.value
             val index = labels.indices.indexOfFirst { i ->
