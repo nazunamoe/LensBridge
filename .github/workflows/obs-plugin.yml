@@ -17,7 +17,7 @@ jobs:
     name: 프로토콜 테스트 + 가짜 기기 E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 단위 테스트 (OBS 불필요)
         run: |
@@ -25,7 +25,7 @@ jobs:
           cmake --build build-tests
           ctest --test-dir build-tests --output-on-failure
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -44,7 +44,7 @@ jobs:
     name: 플러그인 빌드 (Linux)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 의존성
         run: |
@@ -59,7 +59,7 @@ jobs:
           ctest --test-dir build --output-on-failure
           cmake --install build --prefix "$PWD/dist"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lensbridge-obs-plugin-linux
           path: dist/
