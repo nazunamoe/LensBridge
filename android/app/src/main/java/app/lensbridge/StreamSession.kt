@@ -375,6 +375,7 @@ class StreamSession(
 
     private fun changeFocus(point: PointF?, lock: Boolean) {
         if (current == null) return
+        if (point != null && (!point.x.isFinite() || !point.y.isFinite())) return // PC가 보낸 값 검사
         focusPoint = point
         aeAfLocked = lock
         camera?.setFocus(point, lock)

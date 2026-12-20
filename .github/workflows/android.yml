@@ -33,6 +33,32 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
 
+      # 배포용 APK: 서명 키는 저장소 시크릿에만 둔다 (LB_RELEASE_KEYSTORE_BASE64 = PKCS12 키스토어 base64,
+      # LB_RELEASE_STORE_PASSWORD, LB_RELEASE_KEY_ALIAS, LB_RELEASE_KEY_PASSWORD).
+      # 시크릿이 없으면 서명 없이 빌드만 해서 release 전용 오류(lintVital 등)를 미리 잡는다.
+      - name: assembleRelease
+        working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.LB_RELEASE_KEYSTORE_BASE64 }}
+          LB_RELEASE_STORE_PASSWORD: ${{ secrets.LB_RELEASE_STORE_PASSWORD }}
+          LB_RELEASE_KEY_ALIAS: ${{ secrets.LB_RELEASE_KEY_ALIAS }}
+          LB_RELEASE_KEY_PASSWORD: ${{ secrets.LB_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            export LB_RELEASE_KEYSTORE="$RUNNER_TEMP/release.p12"
+            echo "SIGNED_RELEASE=1" >> "$GITHUB_ENV"
+          fi
+          gradle assembleRelease --no-daemon --stacktrace
+          rm -f "$RUNNER_TEMP/release.p12"
+
+      - uses: actions/upload-artifact@v7
+        if: env.SIGNED_RELEASE == '1'
+        with:
+          name: LensBridge-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
       - name: Lint (실패해도 계속)
         working-directory: android
         continue-on-error: true

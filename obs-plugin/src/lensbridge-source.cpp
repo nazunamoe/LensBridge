@@ -39,6 +39,20 @@ constexpr int64_t kPongTimeoutMs = 8000;  // ping은 2초마다. 응답이 이�
 constexpr int64_t kMaxLagNs = 500000000;  // 받은 영상이 0.5초 넘게 밀리면 다음 키프레임까지 버린다
 
 /**
+ * 폰이 보낸 글(로그·알림·오류)을 OBS 로그·상태 줄에 넣기 전에 다듬는다. 줄바꿈·제어 문자를 넣으면
+ * 로그에 가짜 줄을 끼워 넣을 수 있고, 너무 길면 로그가 불어난다.
+ */
+std::string printable(const char *text, size_t max_len = 1000)
+{
+	std::string out;
+	for (const char *p = text ? text : ""; *p && out.size() < max_len; p++) {
+		const unsigned char c = static_cast<unsigned char>(*p);
+		out.push_back(c < 0x20 || c == 0x7f ? ' ' : char(c));
+	}
+	return out;
+}
+
+/**
  * adb 경로 결정: 사용자가 지정했으면 그대로, 비어 있으면 플러그인에 동봉한 adb
  * (data/obs-plugins/lensbridge/adb/), 그것도 없으면 PATH의 adb.
  */
@@ -792,8 +806,9 @@ void LensBridgeSource::handle_control(const std::string &line)
 	} else if (type == "notice") {
 		// 폰이 스스로 복구 중일 수 있다 (멈춤 감지 → 카메라·인코더 재시작). 그동안은 영상이 끊겨도 기다린다.
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
-		LB_LOG(LOG_INFO, "폰 알림: %s", obs_data_get_string(msg.d, "message"));
-		set_status(obs_data_get_string(msg.d, "message"));
+		const std::string message = printable(obs_data_get_string(msg.d, "message"), 300);
+		LB_LOG(LOG_INFO, "폰 알림: %s", message.c_str());
+		set_status(message);
 	} else if (type == "status" && streaming_) {
 		std::string lens;
 		{
@@ -820,8 +835,9 @@ void LensBridgeSource::handle_control(const std::string &line)
 		if (rtt_us > 50000)
 			LB_LOG(LOG_DEBUG, "control 왕복 %lld ms", rtt_us / 1000);
 	} else if (type == "error") {
-		LB_LOG(LOG_WARNING, "폰 오류: %s", obs_data_get_string(msg.d, "message"));
-		set_status(std::string(T("Status.PhoneError")) + ": " + obs_data_get_string(msg.d, "message"));
+		const std::string message = printable(obs_data_get_string(msg.d, "message"), 300);
+		LB_LOG(LOG_WARNING, "폰 오류: %s", message.c_str());
+		set_status(std::string(T("Status.PhoneError")) + ": " + message);
 	}
 }
 
@@ -835,7 +851,7 @@ void LensBridgeSource::log_phone_line(int64_t epoch, int64_t seq, const char *li
 	if (seq <= log_seq_)
 		return;
 	log_seq_ = seq;
-	LB_LOG(LOG_INFO, "[폰] %s", line);
+	LB_LOG(LOG_INFO, "[폰] %s", printable(line).c_str());
 }
 
 bool LensBridgeSource::send_control(const std::string &json)

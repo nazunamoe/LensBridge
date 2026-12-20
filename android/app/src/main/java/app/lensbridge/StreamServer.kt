@@ -3,6 +3,7 @@ package app.lensbridge
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Process
 import java.io.IOException
 
 /**
@@ -41,6 +42,14 @@ class StreamServer(private val session: StreamSession) {
     }
 
     private fun dispatch(socket: LocalSocket) {
+        // abstract 소켓은 폰의 다른 앱도 이름만 알면 접속할 수 있다. adb forward로 들어온 연결(adbd = shell)과
+        // 루트(adb root), 앱 자신(stop의 깨우기 접속)만 받는다. 아니면 다른 앱이 카메라 영상을 가로채거나 조작할 수 있다.
+        val uid = runCatching { socket.peerCredentials.uid }.getOrDefault(-1)
+        if (uid != SHELL_UID && uid != ROOT_UID && uid != Process.myUid()) {
+            DiagLog.w(TAG, "허용되지 않은 연결 거부 (uid $uid)")
+            runCatching { socket.close() }
+            return
+        }
         // 채널 바이트를 안 보내고 붙잡고만 있는 연결이 스레드를 계속 차지하지 않게 잠깐만 기다린다
         val channel = try {
             socket.soTimeout = CHANNEL_BYTE_TIMEOUT_MS
@@ -75,5 +84,7 @@ class StreamServer(private val session: StreamSession) {
     companion object {
         private const val TAG = "LB.Server"
         private const val CHANNEL_BYTE_TIMEOUT_MS = 3_000
+        private const val SHELL_UID = 2000 // adbd (android.os.Process.SHELL_UID)
+        private const val ROOT_UID = 0
     }
 }

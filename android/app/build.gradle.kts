@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseKeystore: String? = System.getenv("LB_RELEASE_KEYSTORE")?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "app.lensbridge"
     compileSdk = 35
@@ -29,6 +31,17 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        // 배포용 키: 저장소에는 두지 않는다. CI가 GitHub 시크릿(LB_RELEASE_*)을 풀어 경로와 비밀번호를 넘긴다.
+        // 디버그 키는 저장소에 공개돼 있어서 누구나 같은 서명으로 "업데이트"를 만들 수 있으므로 배포에 쓰지 않는다.
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storeType = "pkcs12"
+                storePassword = System.getenv("LB_RELEASE_STORE_PASSWORD")
+                keyAlias = System.getenv("LB_RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("LB_RELEASE_KEY_PASSWORD") ?: System.getenv("LB_RELEASE_STORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -37,6 +50,8 @@ android {
         }
         release {
             isMinifyEnabled = false
+            isDebuggable = false // 배포본은 run-as·디버거 연결을 막는다
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

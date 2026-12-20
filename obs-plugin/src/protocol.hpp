@@ -110,7 +110,7 @@ public:
 	void reset() { buf_.clear(); }
 
 private:
-	static constexpr size_t kMaxLine = 4u << 20;
+	static constexpr size_t kMaxLine = 1u << 20; // capabilities·로그 묶음도 수십 KB라 1 MB면 충분하다
 	std::string buf_;
 };
 
