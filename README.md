@@ -38,6 +38,17 @@ LensBridge/
 기기가 지원하지 않는 모드는 자동으로 한 단계 낮춰 적용하고, 실제 적용 결과(`CaptureResult`)를
 제어 채널로 PC에 알려 준다.
 
+## 배포 (GitHub Release)
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0      # 미리보기 배포는 v0.3.0-beta1 처럼
+```
+
+태그를 push하면 `Release` 워크플로가 APK, Windows 설치기·zip, Linux 플러그인을 빌드해 **Releases** 페이지에 올린다
+(SHA256SUMS 포함). Actions 탭에서 `Release` → Run workflow 로 태그 이름만 넣어 돌려도 된다.
+APK는 저장소 시크릿 `LB_RELEASE_KEYSTORE_BASE64`, `LB_RELEASE_STORE_PASSWORD`, `LB_RELEASE_KEY_ALIAS`,
+`LB_RELEASE_KEY_PASSWORD` 가 있으면 배포용 키로 서명되고, 없으면 디버그 서명 APK가 `-debug` 이름으로 올라간다.
+
 ## 빌드 결과 받기 (GitHub Actions)
 
 `main`에 push하면 자동으로 빌드된다. **Actions 탭 → 최신 실행 → Artifacts** 에서 받는다.
@@ -95,7 +106,8 @@ python tools/lb_receive.py --no-adb --seconds 3 -o /tmp/fake.bin --meta /tmp/met
 
 - [x] Phase 0: 기능 탐지 + 안정화 모드별 스트림 (Python 수신기로 확인)
 - [ ] Phase 1: OBS 소스 플러그인 MVP (1080p60 HEVC, 자동 adb 연결)
-- [ ] Phase 2: 4K30 / 10비트 HLG, 렌즈 전환·초점·노출 원격 제어, 폰 마이크
+- [x] Phase 2: 렌즈 전환·줌·초점·노출 원격 제어, 폰 미리보기, 폰 마이크(48 kHz), 지연 측정 표시
+- [ ] Phase 2+: 4K30 / 10비트 HLG 실기기 검증
 - [ ] Phase 3: PC측 자이로 보정 필터 (meta 채널의 자이로·OIS 샘플 사용)
 - [ ] Phase 4: 와이파이 연결, 멀티 폰
 

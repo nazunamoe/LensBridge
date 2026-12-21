@@ -12,7 +12,7 @@ PC는 채널마다 **별도 TCP 연결**을 맺고, 연결 직후 1바이트로 
 | `C` (0x43) | control | 양방향 | UTF-8 JSON, 한 줄에 메시지 하나 (`\n` 구분) |
 | `V` (0x56) | video | 폰 → PC | 바이너리 패킷 (아래) |
 | `M` (0x4D) | meta | 폰 → PC | UTF-8 JSON 줄 |
-| `A` (0x41) | audio | 폰 → PC | (예약, Phase 2) |
+| `A` (0x41) | audio | 폰 → PC | 바이너리 패킷 (영상과 같은 12바이트 헤더 + PCM) |
 
 control 채널이 먼저 연결돼야 하며, control이 끊기면 폰은 세션을 정리한다.
 `V` 채널은 `start` 메시지 전후 어느 때나 연결해도 된다. 연결 시점 이후의 첫 패킷은
@@ -32,6 +32,19 @@ control 채널이 먼저 연결돼야 하며, control이 끊기면 폰은 세션
 ```
 
 payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드 포함)이다.
+
+## 오디오 패킷 (폰 마이크)
+
+영상과 같은 12바이트 헤더(플래그 없음) + **PCM s16le, 48 kHz, 모노**, 10 ms(480샘플, 960바이트)씩.
+PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (`AudioRecord.getTimestamp(TIMEBASE_BOOTTIME)`).
+압축하지 않는다: 96 KB/s 라 USB에 부담이 없고 인코더 지연이 없다.
+
+- PC가 `A` 채널을 열 때만 폰이 마이크를 켠다 (OBS 속성 "폰 마이크"). control이 끊기면 마이크도 끈다.
+- 폰은 control로 `{"type":"audio","running":true,"sampleRate":48000,"channels":1,"format":"s16le"}` 를 보낸다.
+  권한이 없거나 마이크를 못 열면 `running:false` + `reason` (`permission` | `open`) 과 `notice`.
+- `capabilities.audio` = `{"permission":bool,"sampleRate":48000,"channels":1,"format":"s16le"}`.
+- OBS 플러그인은 소리 PTS를 **영상이 정한 기준점**으로 OBS 시계에 옮긴다. 영상은 버퍼 없이 도착 즉시 보여 주므로,
+  소리 타임스탬프가 영상 지연만큼 뒤로 잡혀 OBS가 그만큼 늦게 내보낸다 → 입 모양과 소리가 맞는다.
 
 ## control 메시지
 
@@ -137,11 +150,16 @@ payload는 MediaCodec 출력 그대로의 **Annex-B** 바이트열(시작 코드
 
 Phase 3에서 `{"type":"gyro","samples":[[tUs,x,y,z],...]}`, `{"type":"oisSamples",...}` 추가 예정.
 
-## 시계 동기화
+## 시계 동기화와 지연 측정
 
-PC는 `ping` 에 자기 시간 `t` 를 넣어 보내고, 폰은 같은 `t` 와 자신의 PTS 시계
-(`SystemClock.elapsedRealtimeNanos()/1000`, 카메라 타임스탬프 소스가 REALTIME일 때 PTS와 같은 기준)를
-`deviceUs` 로 돌려준다. PC는 왕복 시간의 절반을 빼서 `PTS → PC 시계` 오프셋을 추정한다.
+PC는 `ping` 에 자기 시각 `t`(µs)를 넣어 보내고, 폰은 같은 `t` 와 자신의 시각 `deviceUs`
+(`SystemClock.elapsedRealtimeNanos()/1000`)를 돌려준다. 카메라 타임스탬프 소스가 REALTIME이면 영상 PTS와 같은 시계다.
+
+- 오프셋 = `deviceUs − (t + RTT/2)`. 최근 30개 표본 중 **RTT가 가장 짧은 표본**을 쓴다 (오차 ≤ RTT/2).
+- 지연 = (PC가 프레임을 OBS에 넘긴 시각) − (센서가 찍은 시각 = PTS − 오프셋). 인코딩 + USB + 디코딩이 모두 들어간다.
+- OBS 상태 줄에 `지연 48 ms (41~63)` (최근 120프레임 평균·최소·최대), OBS 로그에 30초마다 기록한다.
+- `tools/lb_receive.py` 는 디코딩 전(수신 시점)까지의 지연을 1초마다 보여 준다. 안정화 모드별 비교에 쓴다.
+- 값이 0 미만이거나 5초를 넘으면 그 카메라의 타임스탬프 기준이 다른 것으로 보고 재지 않는다.
 
 ## 송출 중 렌즈 전환
 

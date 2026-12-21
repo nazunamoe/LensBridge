@@ -8,6 +8,7 @@ TCP 포트에서 폰 앱과 같은 프로토콜로 응답한다 (영상 바이�
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import socket
 import struct
@@ -17,6 +18,7 @@ import time
 FLAG_CONFIG = 1 << 63
 FLAG_KEYFRAME = 1 << 62
 HEADER = struct.Struct(">QI")
+FAKE_ENCODE_LATENCY_US = 40_000
 
 CAPS = {
     "type": "capabilities", "protocol": 1, "liveLens": True, "liveReconfig": True,
@@ -51,6 +53,7 @@ class Device:
         self.control: socket.socket | None = None
         self.video: socket.socket | None = None
         self.meta: socket.socket | None = None
+        self.audio: socket.socket | None = None
         self.config: dict | None = None
         self.fixed: str | None = None
         self.streaming = threading.Event()
@@ -165,7 +168,8 @@ class Device:
             fps = (self.config or {}).get("fps", 30)
             with self.lock:
                 video, meta = self.video, self.meta
-            pts = time.monotonic_ns() // 1000
+            # 센서가 찍은 시각 = 보내는 시각보다 40 ms 전 (인코딩 지연 흉내) → 지연 측정 시험용
+            pts = time.monotonic_ns() // 1000 - FAKE_ENCODE_LATENCY_US
             if video:
                 try:
                     if frame % fps == 0:
@@ -188,6 +192,30 @@ class Device:
             frame += 1
             time.sleep(1 / fps)
 
+    def audio_loop(self, sock: socket.socket) -> None:
+        """440 Hz 사인파, 10 ms(480 샘플)씩. PTS는 영상과 같은 시계, 5 ms 전."""
+        n = 0
+        next_t = time.monotonic()
+        while True:
+            with self.lock:
+                if self.audio is not sock:
+                    return
+            samples = bytearray()
+            for i in range(480):
+                v = int(8000 * math.sin(2 * math.pi * 440 * (n + i) / 48000))
+                samples += struct.pack("<h", v)
+            pts = time.monotonic_ns() // 1000 - 5000
+            try:
+                sock.sendall(HEADER.pack(pts, len(samples)) + bytes(samples))
+            except OSError:
+                with self.lock:
+                    if self.audio is sock:
+                        self.audio = None
+                return
+            n += 480
+            next_t += 0.01
+            time.sleep(max(0.0, next_t - time.monotonic()))
+
     def handle(self, sock: socket.socket) -> None:
         ch = sock.recv(1)
         if ch == b"C":
@@ -198,6 +226,12 @@ class Device:
         elif ch == b"M":
             with self.lock:
                 self.meta = sock
+        elif ch == b"A":
+            with self.lock:
+                self.audio = sock
+            self.send_control({"type": "audio", "running": True, "sampleRate": 48000, "channels": 1,
+                               "format": "s16le"})
+            threading.Thread(target=self.audio_loop, args=(sock,), daemon=True).start()
         else:
             sock.close()
 

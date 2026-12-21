@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 
 SOCKET_NAME = "lensbridge"
 ACTIVITY = "app.lensbridge/.MainActivity"
@@ -114,6 +115,42 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
     return bytes(buf)
 
 
+# --------------------------------------------------------------------------- 지연 측정
+
+def now_us() -> int:
+    return time.monotonic_ns() // 1000
+
+
+class ClockSync:
+    """ping/pong으로 폰 시계(PTS 기준) ↔ PC 시계 오프셋 추정. RTT가 가장 짧은 최근 표본을 쓴다."""
+
+    def __init__(self) -> None:
+        self.samples: list[tuple[int, int]] = []  # (rtt, offset)
+        self.lock = threading.Lock()
+
+    def add(self, sent_us: int, device_us: int, recv_us: int) -> None:
+        rtt = recv_us - sent_us
+        if not 0 <= rtt <= 2_000_000:
+            return
+        with self.lock:
+            self.samples = (self.samples + [(rtt, device_us - (sent_us + rtt // 2))])[-30:]
+
+    def best(self) -> tuple[int, int] | None:
+        with self.lock:
+            return min(self.samples) if self.samples else None
+
+    def device_to_pc(self, device_us: int) -> int | None:
+        b = self.best()
+        return None if b is None else device_us - b[1]
+
+
+def fmt_latency(values: list[int]) -> str:
+    if not values:
+        return ""
+    ms = [v / 1000 for v in values]
+    return f"지연 {sum(ms) / len(ms):5.1f} ms ({min(ms):.0f}~{max(ms):.0f})"
+
+
 # --------------------------------------------------------------------------- 출력
 
 def print_capabilities(caps: dict) -> None:
@@ -187,6 +224,7 @@ def main() -> int:
     p.add_argument("--zoom-sweep", help="스트리밍 중 2초마다 바꿀 줌 배율 목록, 예: 0.6,1,3")
     p.add_argument("-o", "--output", help="저장할 Annex-B 파일 (.h265 / .h264)")
     p.add_argument("--meta", help="프레임 메타를 JSON lines로 저장")
+    p.add_argument("--audio-out", help="폰 마이크 소리를 WAV로 저장 (audio 채널)")
     p.add_argument("--seconds", type=float, default=0, help="이 시간 후 종료 (0 = Ctrl+C 까지)")
     args = p.parse_args()
 
@@ -208,6 +246,15 @@ def main() -> int:
             return 0
 
         stop = threading.Event()
+        clock = ClockSync()
+
+        def ping_loop() -> None:
+            # 시계 맞춤: 1초마다 ping (폰은 PTS와 같은 elapsedRealtime 시각으로 pong)
+            while not stop.wait(1.0):
+                try:
+                    ctrl.send({"type": "ping", "t": now_us()})
+                except OSError:
+                    return
 
         def control_loop() -> None:
             while not stop.is_set():
@@ -234,10 +281,19 @@ def main() -> int:
                     print(f"[폰] 알림: {msg.get('message')}")
                 elif t == "error":
                     print(f"[폰] 오류: {msg.get('message')}")
-                elif t != "pong":
+                elif t == "pong":
+                    if "deviceUs" in msg and isinstance(msg.get("t"), int):
+                        clock.add(msg["t"], msg["deviceUs"], now_us())
+                elif t == "audio":
+                    if msg.get("running"):
+                        print(f"[폰] 마이크 {msg.get('sampleRate')} Hz, {msg.get('channels')} ch, {msg.get('format')}")
+                    else:
+                        print(f"[폰] 마이크 사용 불가 ({msg.get('reason')})")
+                elif t not in ("log", "logs"):
                     print(f"[폰] {msg}")
 
         threading.Thread(target=control_loop, daemon=True).start()
+        threading.Thread(target=ping_loop, daemon=True).start()
 
         ctrl.send({
             "type": "start", "cameraId": args.camera, "width": width, "height": height, "fps": args.fps,
@@ -284,6 +340,36 @@ def main() -> int:
 
             threading.Thread(target=meta_loop, daemon=True).start()
 
+        audio_stats = {"packets": 0, "frames": 0, "first_pts": None}
+        if args.audio_out:
+            wav = wave.open(args.audio_out, "wb")
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            audio_sock = open_channel(args.host, args.port, b"A")
+            audio_sock.settimeout(None)
+
+            def audio_loop() -> None:
+                while not stop.is_set():
+                    try:
+                        header = recv_exact(audio_sock, HEADER.size)
+                        if header is None:
+                            break
+                        pts, size = HEADER.unpack(header)
+                        data = recv_exact(audio_sock, size)
+                    except OSError:  # 종료하면서 소켓을 닫았다
+                        break
+                    if data is None:
+                        break
+                    wav.writeframes(data)
+                    audio_stats["packets"] += 1
+                    audio_stats["frames"] += size // 2
+                    if audio_stats["first_pts"] is None:
+                        audio_stats["first_pts"] = pts & PTS_MASK
+
+            audio_thread = threading.Thread(target=audio_loop, daemon=True)
+            audio_thread.start()
+
         video = open_channel(args.host, args.port, b"V")
         video.settimeout(5.0)
         out = open(args.output, "wb") if args.output else None
@@ -293,6 +379,8 @@ def main() -> int:
         frames = keyframes = 0
         bytes_total = bytes_window = frames_window = 0
         first_pts = last_pts = None
+        lat_window: list[int] = []
+        lat_all: list[int] = []
         try:
             while not stop.is_set():
                 header = recv_exact(video, HEADER.size)
@@ -317,13 +405,21 @@ def main() -> int:
                     pts = pts_flags & PTS_MASK
                     first_pts = pts if first_pts is None else first_pts
                     last_pts = pts
+                    # 센서가 찍은 순간 → PC가 받은 순간 (인코딩 + USB, 디코딩 제외)
+                    sensor_pc = clock.device_to_pc(pts)
+                    if sensor_pc is not None:
+                        lat = now_us() - sensor_pc
+                        if 0 <= lat <= 5_000_000:
+                            lat_window.append(lat)
+                            lat_all.append(lat)
 
                 now = time.monotonic()
                 if now - last_report >= 1.0:
                     dt = now - last_report
                     print(f"  {frames_window / dt:5.1f} fps  {bytes_window * 8 / dt / 1e6:6.2f} Mbps  "
-                          f"(총 {frames}프레임, 키프레임 {keyframes})")
+                          f"{fmt_latency(lat_window)}  (총 {frames}프레임, 키프레임 {keyframes})")
                     last_report, bytes_window, frames_window = now, 0, 0
+                    lat_window = []
                 if args.seconds and now - start >= args.seconds:
                     break
         except KeyboardInterrupt:
@@ -341,11 +437,24 @@ def main() -> int:
             if meta_file:
                 meta_file.close()
             video.close()
+            if args.audio_out:
+                audio_sock.close()
+                audio_thread.join(1.0)
+                wav.close()
 
         if first_pts is not None and last_pts is not None and frames > 1:
             span = (last_pts - first_pts) / 1e6
             print(f"\n수신: {frames}프레임, PTS 기준 {span:.2f}초 → 평균 {(frames - 1) / span if span else 0:.1f} fps, "
                   f"{bytes_total / 1e6:.1f} MB")
+        if lat_all:
+            best = clock.best()
+            print(f"수신 {fmt_latency(lat_all)} · 시계 맞춤 왕복 {best[0] / 1000:.1f} ms "
+                  f"(센서 → PC 수신, 인코딩·USB 포함 / 디코딩 제외)")
+        if args.audio_out:
+            secs = audio_stats["frames"] / 48000
+            print(f"소리: {audio_stats['packets']}개 패킷, {secs:.2f}초 → {args.audio_out}")
+            if audio_stats["first_pts"] is not None and first_pts is not None:
+                print(f"  첫 소리 PTS − 첫 영상 PTS = {(audio_stats['first_pts'] - first_pts) / 1000:+.1f} ms")
         if args.output:
             print(f"저장: {args.output}  (재생: ffplay {args.output})")
         return 0

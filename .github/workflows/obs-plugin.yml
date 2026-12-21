@@ -7,6 +7,13 @@ on:
   pull_request:
     paths: ['obs-plugin/**', 'tools/**', '.github/workflows/obs-plugin.yml', '.github/scripts/**', '.github/installer/**']
   workflow_dispatch:
+  # release.yml 이 태그 버전으로 부른다
+  workflow_call:
+    inputs:
+      version:
+        description: '배포 버전 (예: 0.2.0). 비우면 CMakeLists 의 버전'
+        type: string
+        default: ''
 
 concurrency:
   group: obs-plugin-${{ github.ref }}
@@ -43,6 +50,18 @@ jobs:
           test -s out.bin
           test "$(wc -l < meta.jsonl)" -gt 10
           python -c "import json; c=json.load(open('caps.json')); assert c['type']=='capabilities' and c['cameras']"
+          # 폰 마이크(audio 채널)와 지연 측정: 가짜 기기는 인코딩 지연 40 ms, 소리는 440 Hz 사인파
+          python tools/lb_receive.py --no-adb --seconds 3 --audio-out audio.wav | tee av.log
+          python - <<'PY'
+          import re, wave
+          log = open("av.log", encoding="utf-8").read()
+          m = re.search(r"수신 지연\s+([\d.]+) ms", log)
+          assert m and 35 <= float(m.group(1)) <= 60, f"지연 측정값 이상: {m and m.group(1)}"
+          w = wave.open("audio.wav")
+          assert w.getframerate() == 48000 and w.getnchannels() == 1
+          assert w.getnframes() > 48000 * 2, f"소리가 너무 짧음: {w.getnframes()}"
+          print("지연", m.group(1), "ms, 소리", w.getnframes() / 48000, "초 OK")
+          PY
 
       - name: 렌즈 전환 반복 시험 (soak)
         working-directory: tools
@@ -85,6 +104,7 @@ jobs:
       # 이 OBS 버전의 헤더·FFmpeg로 빌드하고, 그 배포판 DLL과 호환되는지 검사한다
       OBS_VERSION: '33.0.3'
       GH_TOKEN: ${{ github.token }}
+      LB_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
 
