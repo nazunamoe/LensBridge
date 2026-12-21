@@ -1,0 +1,145 @@
+name: Release
+
+# v로 시작하는 태그를 push하면(예: git tag v0.2.0 && git push origin v0.2.0)
+# APK, Windows 설치기·zip, Linux 플러그인을 빌드해 GitHub Release에 올린다.
+# 태그 없이 Actions 탭에서 직접 돌릴 수도 있다 (그때는 지금 커밋에 태그를 만든다).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 태그 (예: v0.2.0, 미리보기는 v0.3.0-beta1)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: 버전 확인
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - id: v
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::태그 형식이 vX.Y.Z 또는 vX.Y.Z-이름 이 아님: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
+          echo "### LensBridge $VERSION 배포" >> "$GITHUB_STEP_SUMMARY"
+
+  android:
+    name: 안드로이드
+    needs: version
+    uses: ./.github/workflows/android.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+    secrets: inherit
+
+  obs-plugin:
+    name: OBS 플러그인
+    needs: version
+    uses: ./.github/workflows/obs-plugin.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    name: Release 올리기
+    needs: [version, android, obs-plugin]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dl
+
+      - name: 배포 파일 정리
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          ls -R dl | head -50
+
+          # APK: 배포용 키로 서명된 것이 있으면 그것, 없으면 디버그 서명 APK
+          if ls dl/LensBridge-release-apk/*.apk >/dev/null 2>&1; then
+            cp dl/LensBridge-release-apk/*.apk "out/LensBridge-$VERSION.apk"
+            echo "APK_KIND=release" >> "$GITHUB_ENV"
+          else
+            cp dl/LensBridge-debug-apk/*.apk "out/LensBridge-$VERSION-debug.apk"
+            echo "APK_KIND=debug" >> "$GITHUB_ENV"
+          fi
+
+          # Windows 설치기 (이미 버전이 붙은 이름) + 수동 설치용 zip
+          cp dl/LensBridge-OBS-Windows-Setup/*.exe out/
+          win_dir=$(ls -d dl/LensBridge-OBS-*-Windows-x64 | head -1)
+          (cd "$win_dir" && zip -qr "$GITHUB_WORKSPACE/out/LensBridge-OBS-$VERSION-Windows-x64.zip" .)
+
+          # Linux 플러그인
+          tar -C dl/lensbridge-obs-plugin-linux -czf "out/LensBridge-OBS-$VERSION-Linux-x86_64.tar.gz" .
+
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          ls -la out
+
+      - name: 릴리스 노트
+        run: |
+          obs_version=$(grep -oP "OBS_VERSION: '\K[0-9.]+" .github/workflows/obs-plugin.yml | head -1)
+          if [ "$APK_KIND" = release ]; then
+            apk_line="- \`LensBridge-$VERSION.apk\` — 폰 앱 (배포용 키로 서명)"
+          else
+            apk_line="- \`LensBridge-$VERSION-debug.apk\` — 폰 앱 (**디버그 서명**: 저장소 시크릿 \`LB_RELEASE_*\` 를 등록하면 배포용 서명 APK가 올라갑니다)"
+          fi
+          cat > notes.md <<EOF
+          ## 받을 파일
+
+          $apk_line
+          - \`LensBridge-OBS-$VERSION-Setup.exe\` — **Windows OBS 플러그인 설치기** (OBS 폴더 자동 탐지, adb 포함)
+          - \`LensBridge-OBS-$VERSION-Windows-x64.zip\` — 수동 설치용 (OBS 폴더에 \`obs-plugins\`, \`data\` 를 덮어쓰기)
+          - \`LensBridge-OBS-$VERSION-Linux-x86_64.tar.gz\` — Linux 플러그인
+          - \`SHA256SUMS.txt\` — 파일 검증용
+
+          Windows 플러그인은 OBS $obs_version 기준으로 빌드했습니다.
+          설치기는 코드 서명이 없어 SmartScreen 경고가 뜰 수 있습니다 (추가 정보 → 실행).
+
+          ## 설치
+          1. 폰에 APK 설치 → 앱을 한 번 열어 카메라·마이크 권한 허용, 개발자 옵션에서 USB 디버깅 켜기
+          2. PC에서 Setup.exe 실행 (OBS는 꺼 둔 상태로)
+          3. OBS → 소스 추가 → **LensBridge (안드로이드 USB 카메라)**
+
+          EOF
+          cat notes.md
+
+      - name: Release 만들기
+        run: |
+          set -euo pipefail
+          flags=(--title "LensBridge $VERSION" --notes-file notes.md --generate-notes)
+          if [ "${{ needs.version.outputs.prerelease }}" = true ]; then flags+=(--prerelease); fi
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            flags+=(--target "$GITHUB_SHA")   # 직접 실행: 태그가 없으면 지금 커밋에 만든다
+          else
+            flags+=(--verify-tag)             # 태그 push: 그 태그가 반드시 있어야 한다
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "이미 있는 릴리스 → 파일만 교체"
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* "${flags[@]}"
+          fi
+          echo "릴리스: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

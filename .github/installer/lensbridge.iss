@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
+#ifndef AppNumVersion
+  #define AppNumVersion AppVersion
+#endif
 #ifndef ObsVersion
   #define ObsVersion "33.0.3"
 #endif
@@ -43,7 +46,7 @@ WizardStyle=modern
 ; 설치 중 OBS가 켜져 있으면 끄라고 안내 (Restart Manager)
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumVersion}
 VersionInfoDescription=LensBridge OBS plugin installer (built for OBS {#ObsVersion})
 
 [Languages]

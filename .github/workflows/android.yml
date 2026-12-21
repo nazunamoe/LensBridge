@@ -7,6 +7,13 @@ on:
   pull_request:
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
+  # release.yml 이 태그 버전으로 부른다
+  workflow_call:
+    inputs:
+      version:
+        description: '배포 버전 (예: 0.2.0). 비우면 개발 빌드 버전'
+        type: string
+        default: ''
 
 concurrency:
   group: android-${{ github.ref }}
@@ -16,6 +23,8 @@ jobs:
   build:
     name: APK 빌드
     runs-on: ubuntu-latest
+    env:
+      LB_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
 

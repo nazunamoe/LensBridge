@@ -33,6 +33,14 @@ function Invoke-VS([string]$cmd) {
     if ($LASTEXITCODE -ne 0) { throw "실패 ($LASTEXITCODE): $cmd" }
 }
 
+# 버전: 태그 배포는 LB_VERSION(예: 0.2.0, 0.3.0-beta1), 평소에는 CMakeLists 의 버전
+$appVersion = $env:LB_VERSION
+if (-not $appVersion) {
+    $appVersion = (Select-String -Path obs-plugin\CMakeLists.txt -Pattern 'project\(lensbridge VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+}
+$appNumVersion = ($appVersion -split '-')[0]   # 파일 속성 버전은 숫자만 허용
+Write-Host "LensBridge 버전 $appVersion"
+
 # ---------------------------------------------------------------- 1. OBS 소스 (헤더, 의존성 버전)
 Step "OBS $ObsVersion 소스"
 $obsSrc = Join-Path $work 'obs-src'
@@ -116,7 +124,8 @@ cmake -S obs-plugin -B $build -A x64 `
     "-DLIBOBS_INCLUDE_DIR=$obsSrc/libobs" `
     "-DLIBOBS_LIB=$work/obs.lib" `
     "-DLENSBRIDGE_EXTRA_INCLUDE=$gen" `
-    "-DFFMPEG_ROOT=$depsDir"
+    "-DFFMPEG_ROOT=$depsDir" `
+    "-DLENSBRIDGE_VERSION_STRING=$appVersion"
 if ($LASTEXITCODE -ne 0) { throw 'cmake 구성 실패' }
 cmake --build $build --config RelWithDebInfo --parallel
 if ($LASTEXITCODE -ne 0) { throw '빌드 실패' }
@@ -215,9 +224,8 @@ $defines = @()
 if (Test-Path (Join-Path $innoDir 'Languages\Korean.isl')) { $defines += '/DHasKorean' }
 else { Write-Host '::warning::Inno Setup에 Korean.isl 이 없어 영어 설치기만 만듭니다' }
 
-$appVersion = (Select-String -Path obs-plugin\CMakeLists.txt -Pattern 'project\(lensbridge VERSION ([0-9.]+)').Matches[0].Groups[1].Value
 $installerOut = Join-Path $work 'installer'
-& $iscc /Q @defines "/DAppVersion=$appVersion" "/DObsVersion=$ObsVersion" "/DDistDir=$dist" "/DOutputDir=$installerOut" .github\installer\lensbridge.iss
+& $iscc /Q @defines "/DAppVersion=$appVersion" "/DAppNumVersion=$appNumVersion" "/DObsVersion=$ObsVersion" "/DDistDir=$dist" "/DOutputDir=$installerOut" .github\installer\lensbridge.iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC 실패 ($LASTEXITCODE)" }
 Get-ChildItem $installerOut | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.Name }
 EndStep
