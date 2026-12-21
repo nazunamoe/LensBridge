@@ -1,6 +1,8 @@
 package app.lensbridge
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -50,6 +52,12 @@ class CapabilityProbe(private val context: Context) {
             .put("app", appInfo())
             .put("cameras", cameras)
             .put("encoders", describeEncoders())
+            .put("audio", JSONObject()
+                .put("permission", context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED)
+                .put("sampleRate", AudioCapture.SAMPLE_RATE)
+                .put("channels", AudioCapture.CHANNELS)
+                .put("format", AudioCapture.FORMAT))
     }
 
     /** 폰에 깔린 앱이 어느 빌드인지 OBS 로그에 남기기 위해 (CI 빌드는 versionCode=실행 번호, versionName에 커밋). */

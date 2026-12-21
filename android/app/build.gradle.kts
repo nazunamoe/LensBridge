@@ -18,7 +18,9 @@ android {
         // CI 빌드는 실행 번호를 versionCode로 써서 빌드마다 올라가게 하고, versionName에 커밋을 붙인다.
         // 폰에 어느 빌드가 깔렸는지 OBS 로그(앱 버전)로 바로 알 수 있다.
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionName = "0.1.0" + (System.getenv("GITHUB_SHA")?.take(7)?.let { "+$it" } ?: "-local")
+        // 태그 배포(release.yml)는 LB_VERSION(예: 0.2.0)을 그대로 쓴다
+        versionName = System.getenv("LB_VERSION")?.takeIf { it.isNotBlank() }
+            ?: ("0.1.0" + (System.getenv("GITHUB_SHA")?.take(7)?.let { "+$it" } ?: "-local"))
     }
 
     // 디버그 서명 키를 저장소에 고정한다. CI 러너마다 새 키가 만들어지면 서명이 달라져

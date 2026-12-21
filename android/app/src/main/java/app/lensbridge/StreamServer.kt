@@ -61,6 +61,7 @@ class StreamServer(private val session: StreamSession) {
             Protocol.CH_CONTROL -> session.attachControl(socket)
             Protocol.CH_VIDEO -> session.attachVideo(socket)
             Protocol.CH_META -> session.attachMeta(socket)
+            Protocol.CH_AUDIO -> session.attachAudio(socket)
             else -> {
                 DiagLog.w(TAG, "알 수 없는 채널 바이트: $channel")
                 runCatching { socket.close() }

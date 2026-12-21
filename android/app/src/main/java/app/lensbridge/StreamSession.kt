@@ -1,6 +1,8 @@
 package app.lensbridge
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.PointF
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -61,6 +63,9 @@ class StreamSession(
         encoder?.requestKeyframe()
     }
     private val metaSender = ChannelSender("meta", META_QUEUE_BYTES, keyframeGated = false)
+    private val audioSender = ChannelSender("audio", AUDIO_QUEUE_BYTES, keyframeGated = false)
+    /** 폰 마이크. PC가 audio 채널을 열었을 때만 켠다 (세션 핸들러에서만 바꾼다). */
+    private var audio: AudioCapture? = null
 
     @Volatile
     private var encoder: VideoEncoder? = null
@@ -131,6 +136,7 @@ class StreamSession(
         control = null
         old?.close()
         stopStream()
+        stopAudio()
         logsRequested = false
 
         videoSender.detach()
@@ -148,6 +154,7 @@ class StreamSession(
                     DiagLog.i(TAG, "PC 연결 끊김 → 송출 정지")
                     control = null
                     stopStream()
+                    stopAudio()
                     videoSender.detach()
                     metaSender.detach()
                     events.onStateChanged("waiting")
@@ -172,6 +179,40 @@ class StreamSession(
 
     fun attachMeta(socket: LocalSocket) {
         enqueue(socket, true) { metaSender.attach(it) }
+    }
+
+    fun attachAudio(socket: LocalSocket) {
+        enqueue(socket, true, ::connectAudio)
+    }
+
+    private fun connectAudio(socket: LocalSocket) {
+        audioSender.attach(socket)
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            DiagLog.w(TAG, "마이크 권한 없음 → 폰 마이크를 보낼 수 없음")
+            send(JSONObject().put("type", "audio").put("running", false).put("reason", "permission"))
+            send(JSONObject().put("type", "notice").put("message", "폰 마이크를 쓰려면 LensBridge 앱에서 마이크 권한을 허용하세요"))
+            return
+        }
+        if (audio == null) {
+            val capture = AudioCapture { audioSender.offer(it) }
+            if (!capture.start()) {
+                send(JSONObject().put("type", "audio").put("running", false).put("reason", "open"))
+                send(JSONObject().put("type", "notice").put("message", "폰 마이크를 열 수 없습니다 (다른 앱이 쓰는 중일 수 있음)"))
+                return
+            }
+            audio = capture
+        }
+        send(
+            JSONObject().put("type", "audio").put("running", true)
+                .put("sampleRate", AudioCapture.SAMPLE_RATE).put("channels", AudioCapture.CHANNELS)
+                .put("format", AudioCapture.FORMAT),
+        )
+    }
+
+    private fun stopAudio() {
+        audio?.stop()
+        audio = null
+        audioSender.detach()
     }
 
     // ---------------------------------------------------------------- control 메시지
@@ -592,8 +633,10 @@ class StreamSession(
             control = null
             old?.close()
             stopStream()
+            stopAudio()
             videoSender.stop()
             metaSender.stop()
+            audioSender.stop()
             preview = null
             thread.quitSafely()
             cameraThread.quitSafely() // 줄 서 있는 카메라 닫기·인코더 정지는 마저 처리된다
@@ -749,6 +792,8 @@ class StreamSession(
         /** 영상 대기열: 30Mbps 기준 약 0.8초. 넘으면 버리고 다음 키프레임부터 (지연이 쌓이지 않게). */
         private const val VIDEO_QUEUE_BYTES = 3 * 1024 * 1024
         private const val META_QUEUE_BYTES = 256 * 1024
+        /** 오디오 대기열: 96 KB/s 기준 약 2초. 넘치면 쌓인 것을 버린다 (소리가 밀리지 않게). */
+        private const val AUDIO_QUEUE_BYTES = 192 * 1024
         private const val PREVIEW_OFF_MESSAGE = "이 렌즈는 미리보기와 함께 쓰면 영상이 멈춰서 폰 미리보기를 끄고 송출합니다"
     }
 }

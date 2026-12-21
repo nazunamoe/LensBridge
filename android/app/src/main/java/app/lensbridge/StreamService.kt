@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Handler
@@ -43,8 +44,7 @@ class StreamService : Service(), StreamSession.Events {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_waiting)),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_waiting)), serviceTypes())
 
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LensBridge:stream").apply { acquire() }
@@ -59,7 +59,23 @@ class StreamService : Service(), StreamSession.Events {
         _state.value = "waiting"
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 마이크 권한을 나중에 허용했으면 서비스 종류에 마이크를 더한다 (그래야 화면이 꺼져도 마이크가 들린다)
+        runCatching {
+            val text = if (_state.value == "streaming") R.string.notif_streaming else R.string.notif_waiting
+            startForeground(NOTIF_ID, buildNotification(getString(text)), serviceTypes())
+        }.onFailure { DiagLog.w("LB.Service", "포그라운드 서비스 종류 갱신 실패", it) }
+        return START_NOT_STICKY
+    }
+
+    /** 카메라는 항상, 마이크는 권한이 있을 때만 (권한 없이 MICROPHONE 종류를 쓰면 Android 14+에서 예외). */
+    private fun serviceTypes(): Int {
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        return types
+    }
 
     override fun onDestroy() {
         main.removeCallbacks(statusTick)

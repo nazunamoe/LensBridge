@@ -99,6 +99,7 @@ class MainActivity : Activity() {
 
         if (hasPermissions()) {
             if (intent?.action == ACTION_START) startStreamService()
+            askMicrophoneOnce()
         } else {
             requestPermissions(requiredPermissions(), REQ_PERMS)
         }
@@ -598,12 +599,22 @@ class MainActivity : Activity() {
         startForegroundService(Intent(this, StreamService::class.java))
     }
 
+    // 마이크는 선택 (OBS에서 '폰 마이크'를 켤 때만 쓴다). 카메라와 같이 한 번 묻는다.
     private fun requiredPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
+            arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            arrayOf(Manifest.permission.CAMERA)
+            arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         }
+
+    /** 이미 카메라 권한이 있는 기존 설치: 마이크 권한은 한 번만 묻는다 (거절하면 다시 묻지 않음). */
+    private fun askMicrophoneOnce() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("lensbridge", MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_ASKED_MIC, false)) return
+        prefs.edit().putBoolean(PREF_ASKED_MIC, true).apply()
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+    }
 
     private fun hasPermissions(): Boolean =
         checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -612,11 +623,17 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMS && hasPermissions()) startStreamService()
         else if (requestCode == REQ_PERMS) statusView.text = "카메라 권한이 필요합니다"
+        // 마이크를 허용했고 서비스가 이미 돌고 있으면, 서비스 종류에 마이크를 더하도록 다시 알린다
+        if (requestCode == REQ_MIC && hasPermissions() && StreamService.state.value != "stopped" &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) startStreamService()
     }
 
     companion object {
         const val ACTION_START = "app.lensbridge.START"
         private const val REQ_PERMS = 1
+        private const val REQ_MIC = 2
+        private const val PREF_ASKED_MIC = "askedMicrophone"
         private const val ZOOM_STEP = 0.1f // 줌 슬라이더 한 칸
         private const val PREF_STATUS_BAR = "showStatusBar"
     }
