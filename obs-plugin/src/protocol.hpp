@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -18,6 +20,7 @@ constexpr const char *kAndroidStartAction = "app.lensbridge.START";
 constexpr uint8_t kChannelControl = 'C';
 constexpr uint8_t kChannelVideo = 'V';
 constexpr uint8_t kChannelMeta = 'M';
+constexpr uint8_t kChannelAudio = 'A';
 
 constexpr uint64_t kFlagConfig = 1ull << 63;
 constexpr uint64_t kFlagKeyframe = 1ull << 62;
@@ -145,5 +148,97 @@ inline void split_camera_value(std::string value, std::string &camera, std::stri
 		physical = value.substr(slash + 1);
 	}
 }
+
+/**
+ * 폰 시계 ↔ PC 시계 맞추기 (ping/pong).
+ * ping에 PC 시각 t를 넣어 보내면 폰이 자기 시각(deviceUs, PTS와 같은 elapsedRealtime 기준)을 돌려준다.
+ * 왕복 시간(RTT)의 절반이 편도라고 보고 오프셋 = deviceUs − (t + RTT/2).
+ * USB·스케줄링 지연이 섞인 표본이 많으므로, 최근 표본 중 RTT가 가장 짧은 것(가장 덜 흔들린 것)을 쓴다.
+ */
+class ClockSync {
+public:
+	/** 표본 하나. send/recv = PC µs, device = 폰 µs. RTT가 비정상이면 무시. */
+	void add(int64_t pc_send_us, int64_t device_us, int64_t pc_recv_us)
+	{
+		const int64_t rtt = pc_recv_us - pc_send_us;
+		if (rtt < 0 || rtt > 2'000'000)
+			return;
+		samples_.push_back({rtt, device_us - (pc_send_us + rtt / 2)});
+		while (samples_.size() > kWindow)
+			samples_.pop_front();
+		last_rtt_us_ = rtt;
+	}
+
+	bool ready() const { return !samples_.empty(); }
+
+	/** 폰 시각 − PC 시각 (µs). */
+	int64_t offset_us() const { return best().offset; }
+	/** 오프셋을 정한 표본의 RTT: 오프셋 오차는 이것의 절반 이하. */
+	int64_t best_rtt_us() const { return best().rtt; }
+	int64_t last_rtt_us() const { return last_rtt_us_; }
+
+	int64_t device_to_pc_us(int64_t device_us) const { return device_us - offset_us(); }
+
+	void reset()
+	{
+		samples_.clear();
+		last_rtt_us_ = 0;
+	}
+
+private:
+	struct Sample {
+		int64_t rtt;
+		int64_t offset;
+	};
+	static constexpr size_t kWindow = 30; // ping 2초 간격 → 최근 1분
+	Sample best() const
+	{
+		Sample b{0, 0};
+		bool first = true;
+		for (const auto &x : samples_) {
+			if (first || x.rtt < b.rtt) {
+				b = x;
+				first = false;
+			}
+		}
+		return b;
+	}
+	std::deque<Sample> samples_;
+	int64_t last_rtt_us_ = 0;
+};
+
+/**
+ * 지연 통계: 최근 N개 값의 평균·최소·최대 (ms 단위로 보여 주기용).
+ * 값은 "카메라 센서가 찍은 순간 → OBS에 프레임을 넘긴 순간" (인코딩 + USB 전송 + 디코딩 포함).
+ */
+class LatencyStats {
+public:
+	explicit LatencyStats(size_t window = 120) : window_(window) {}
+
+	void add(int64_t us)
+	{
+		values_.push_back(us);
+		sum_ += us;
+		while (values_.size() > window_) {
+			sum_ -= values_.front();
+			values_.pop_front();
+		}
+	}
+	bool empty() const { return values_.empty(); }
+	size_t count() const { return values_.size(); }
+	int64_t avg_us() const { return values_.empty() ? 0 : sum_ / int64_t(values_.size()); }
+	int64_t min_us() const { return values_.empty() ? 0 : *std::min_element(values_.begin(), values_.end()); }
+	int64_t max_us() const { return values_.empty() ? 0 : *std::max_element(values_.begin(), values_.end()); }
+	void reset()
+	{
+		values_.clear();
+		sum_ = 0;
+	}
+
+private:
+	size_t window_;
+	std::deque<int64_t> values_;
+	int64_t sum_ = 0;
+};
 
 } // namespace lensbridge

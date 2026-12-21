@@ -115,6 +115,35 @@ static void test_lens_values()
 	CHECK(id == "0" && physical.empty());
 }
 
+static void test_clock_sync()
+{
+	ClockSync c;
+	CHECK(!c.ready());
+	// 폰 시계가 PC보다 5초 앞섬. 편도 1ms(RTT 2ms) 표본과 흔들린 표본(RTT 40ms, 비대칭)
+	const int64_t skew = 5'000'000;
+	c.add(1'000'000, 1'001'000 + skew, 1'002'000);   // 정확한 표본
+	c.add(3'000'000, 3'035'000 + skew, 3'040'000);   // 응답이 늦게 처리된 표본 (오프셋 +15ms 오차)
+	CHECK(c.ready());
+	CHECK(c.offset_us() == skew);                    // RTT가 짧은 표본을 쓴다
+	CHECK(c.best_rtt_us() == 2000);
+	CHECK(c.last_rtt_us() == 40000);
+	CHECK(c.device_to_pc_us(10'000'000 + skew) == 10'000'000);
+	c.add(5'000'000, 0, 4'000'000);                  // RTT 음수 → 무시
+	CHECK(c.last_rtt_us() == 40000);
+}
+
+static void test_latency_stats()
+{
+	LatencyStats s(3);
+	CHECK(s.empty());
+	s.add(40'000);
+	s.add(60'000);
+	s.add(50'000);
+	CHECK(s.avg_us() == 50'000 && s.min_us() == 40'000 && s.max_us() == 60'000);
+	s.add(90'000); // 창 크기 3 → 40ms 빠짐
+	CHECK(s.count() == 3 && s.min_us() == 50'000 && s.avg_us() == 66'666);
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -124,6 +153,8 @@ int main()
 	test_resolution();
 	test_lens_values();
 	test_adb_devices();
+	test_clock_sync();
+	test_latency_stats();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);
 		return EXIT_FAILURE;

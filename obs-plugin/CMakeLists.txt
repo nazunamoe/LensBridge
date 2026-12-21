@@ -64,7 +64,9 @@ if(LENSBRIDGE_BUILD_PLUGIN)
     src/decoder.cpp
     src/net.cpp
     src/adb.cpp)
-  target_compile_definitions(lensbridge PRIVATE LENSBRIDGE_VERSION="${PROJECT_VERSION}")
+  # 태그 배포 때는 CI가 태그 버전(예: 0.2.0)을 넘긴다. OBS 로그의 "plugin loaded (version …)" 에 찍힌다.
+  set(LENSBRIDGE_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "플러그인 버전 문자열")
+  target_compile_definitions(lensbridge PRIVATE LENSBRIDGE_VERSION="${LENSBRIDGE_VERSION_STRING}")
   target_link_libraries(lensbridge PRIVATE OBS::libobs lensbridge_ffmpeg)
   if(WIN32)
     target_link_libraries(lensbridge PRIVATE ws2_32)
