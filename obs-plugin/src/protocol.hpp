@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <string>
 #include <vector>
@@ -239,6 +240,73 @@ private:
 	size_t window_;
 	std::deque<int64_t> values_;
 	int64_t sum_ = 0;
+};
+
+/**
+ * 소리를 영상에 맞추는 위치 조정기.
+ *
+ * OBS는 소스 오디오 타임스탬프가 연속된 위치에서 70 ms 안쪽으로 어긋나면 무시하고 이어 붙인다
+ * (obs-source.c TS_SMOOTHING_THRESHOLD). 그래서 타임스탬프만 바꿔서는 작은 보정이 먹히지 않는다.
+ * 대신 소리 자체를 늘리거나 줄인다: 늦춰야 하면 무음을 끼우고, 당겨야 하면 앞 샘플을 버린다.
+ * 같은 방식으로 폰 오디오 클록과 PC 클록이 조금씩 벌어지는 것(드리프트)도 잡힌다.
+ *
+ * desired = 이 패킷 첫 샘플이 재생돼야 할 OBS 시각(ns). 반환한 Plan대로 내보내면 된다.
+ */
+class AudioAligner {
+public:
+	struct Plan {
+		bool reset = false;          // 처음이거나 크게 벗어남: ts에서 새로 시작
+		uint32_t silence_frames = 0; // 패킷 앞에 끼울 무음
+		uint32_t drop_frames = 0;    // 패킷 앞에서 버릴 샘플
+		uint64_t ts = 0;             // 내보낼 첫 샘플(무음 포함) 시각
+		bool spliced() const { return reset || silence_frames || drop_frames; }
+	};
+
+	/** threshold_ns 이상 어긋나야 고친다 (흔들림마다 고치지 않게). 사람은 40 ms 안팎부터 어긋남을 느낀다. */
+	explicit AudioAligner(int64_t threshold_ns = 15'000'000, int64_t max_step_ns = 200'000'000)
+		: threshold_(threshold_ns), max_step_(max_step_ns)
+	{
+	}
+
+	Plan next(int64_t desired_ns, uint32_t frames, uint32_t rate)
+	{
+		Plan p;
+		if (!started_ || std::llabs(desired_ns - expected_) > kResetNs) {
+			started_ = true;
+			p.reset = true;
+			p.ts = uint64_t(desired_ns);
+			expected_ = desired_ns + dur(frames, rate);
+			return p;
+		}
+		const int64_t err = desired_ns - expected_; // +: 소리가 너무 이르게 나가는 중 → 늦춘다
+		p.ts = uint64_t(expected_);
+		if (err > threshold_) {
+			const int64_t step = std::min(err, max_step_);
+			p.silence_frames = uint32_t(step * rate / 1'000'000'000LL);
+		} else if (err < -threshold_) {
+			const int64_t step = std::min(-err, max_step_);
+			p.drop_frames = uint32_t(std::min<int64_t>(frames, step * rate / 1'000'000'000LL));
+		}
+		expected_ += dur(int64_t(p.silence_frames) + frames - p.drop_frames, rate);
+		applied_ += (p.silence_frames ? dur(p.silence_frames, rate) : 0) - (p.drop_frames ? dur(p.drop_frames, rate) : 0);
+		return p;
+	}
+
+	/** 지금까지 무음/버리기로 옮긴 양 (ns, +면 늦춤). 표시용. */
+	int64_t applied_ns() const { return applied_; }
+	void reset()
+	{
+		started_ = false;
+		applied_ = 0;
+	}
+
+private:
+	static constexpr int64_t kResetNs = 2'000'000'000LL; // OBS MAX_TS_VAR 와 같은 2초
+	static int64_t dur(int64_t frames, uint32_t rate) { return frames * 1'000'000'000LL / int64_t(rate); }
+	int64_t threshold_, max_step_;
+	bool started_ = false;
+	int64_t expected_ = 0;
+	int64_t applied_ = 0;
 };
 
 } // namespace lensbridge

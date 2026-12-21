@@ -80,6 +80,10 @@ class StreamSession(
     private var sensorOrientation = 90
     private var frontFacing = false
 
+    /** 최근 프레임의 노출 시간. PC가 소리를 영상의 노출 중앙에 맞출 때 쓴다 (pong에 실어 보낸다). */
+    @Volatile
+    private var lastExposureNs = 0L
+
     /** 인코더가 마지막으로 프레임을 내보낸 시각. 멈춤 감시에 쓴다. */
     @Volatile
     private var lastPacketMs = 0L
@@ -254,7 +258,8 @@ class StreamSession(
                 JSONObject()
                     .put("type", "pong")
                     .put("t", msg.opt("t"))
-                    .put("deviceUs", SystemClock.elapsedRealtimeNanos() / 1000L),
+                    .put("deviceUs", SystemClock.elapsedRealtimeNanos() / 1000L)
+                    .put("exposureNs", lastExposureNs),
             )
             else -> send(JSONObject().put("type", "error").put("message", "알 수 없는 메시지: ${msg.optString("type")}"))
         }
@@ -671,6 +676,7 @@ class StreamSession(
             .array()
 
     override fun onFrameMeta(meta: JSONObject) {
+        lastExposureNs = meta.optLong("exposureNs", 0L)
         metaSender.offer((meta.toString() + "\n").toByteArray(Charsets.UTF_8))
     }
 
