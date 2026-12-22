@@ -89,6 +89,10 @@ class CameraController(
     private var lastActivePhysical: String? = null
     private var lastZoom = Float.NaN
 
+    // ---- 깜빡임 방지 (카메라 스레드에서만 바꾼다)
+    private var antiFlicker = AntiFlicker.AUTO
+    private var antiFlickerModes = IntArray(0)
+
     // ---- 초점·노출 (카메라 스레드에서만 바꾼다)
     private var outputAspect = 16f / 9f
     private var maxAfRegions = 0
@@ -133,6 +137,7 @@ class CameraController(
         maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
         canFocus = (chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f &&
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
+        antiFlickerModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
         if (config.height > 0) outputAspect = config.width.toFloat() / config.height
         requestedZoom = config.zoom
         openedSurface = surface
@@ -261,6 +266,7 @@ class CameraController(
                 else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
             )
             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab.videoMode)
+            applyAntiFlicker(this)
         }
         // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
         defaultAfRegions = builder.get(CaptureRequest.CONTROL_AF_REGIONS)
@@ -272,7 +278,8 @@ class CameraController(
             OutputConfiguration(target).apply {
                 if (physicalId != null) setPhysicalCameraId(physicalId)
                 if (config.hdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-                    dynamicRangeProfile = DynamicRangeProfiles.HLG10
+                    dynamicRangeProfile = if (config.color == ColorMode.PQ) DynamicRangeProfiles.HDR10
+                    else DynamicRangeProfiles.HLG10
             }
         }
 
@@ -518,6 +525,33 @@ class CameraController(
         val r = (cx + half).toInt().coerceIn(l + 1, full.right)
         val btm = (cy + half).toInt().coerceIn(t + 1, full.bottom)
         return MeteringRectangle(l, t, r - l, btm - t, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+    }
+
+    /** 이 렌즈가 지원하지 않는 값이면 템플릿 기본값을 그대로 둔다. */
+    private fun applyAntiFlicker(b: CaptureRequest.Builder) {
+        if (antiFlicker.cameraMode in antiFlickerModes)
+            b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antiFlicker.cameraMode)
+    }
+
+    /** 송출 중에도 바로 바꾼다 (세션은 그대로, 반복 요청만). 카메라를 열기 전에 부르면 열 때 적용된다. */
+    fun setAntiFlicker(value: AntiFlicker) {
+        handler.post {
+            if (closed) return@post
+            antiFlicker = value
+            val b = requestBuilder ?: return@post
+            val s = session ?: return@post
+            if (value.cameraMode !in antiFlickerModes) {
+                listener.onCameraNotice("이 렌즈는 깜빡임 방지 '${value.label}'을(를) 지원하지 않습니다")
+                return@post
+            }
+            try {
+                applyAntiFlicker(b)
+                s.setRepeatingRequest(b.build(), captureCallback, handler)
+                DiagLog.i(TAG, "깜빡임 방지: ${value.label}")
+            } catch (e: Exception) {
+                DiagLog.w(TAG, "깜빡임 방지 변경 실패: ${e.message}")
+            }
+        }
     }
 
     /** 줌 적용. 실제 적용된 배율을 돌려준다. */

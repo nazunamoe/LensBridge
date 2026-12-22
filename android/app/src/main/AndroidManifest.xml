@@ -35,6 +35,19 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="설정"
+            android:theme="@style/Theme.LensBridge.Panel"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+        <activity
+            android:name=".CapabilityActivity"
+            android:exported="false"
+            android:label="카메라 기능"
+            android:theme="@style/Theme.LensBridge.Panel"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+
         <service
             android:name=".StreamService"
             android:exported="false"

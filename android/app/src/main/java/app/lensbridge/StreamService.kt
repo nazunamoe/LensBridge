@@ -55,7 +55,7 @@ class StreamService : Service(), StreamSession.Events {
         server = StreamServer(session)
         server.start()
         active.value = session
-        main.postDelayed(statusTick, STATUS_INTERVAL_MS)
+        main.post(statusTick)
         _state.value = "waiting"
     }
 
@@ -102,7 +102,9 @@ class StreamService : Service(), StreamSession.Events {
         val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val percent = if (level >= 0 && scale > 0) level * 100 / scale else -1
-        session.reportStatus(thermalStatus, percent, plugged)
+        // 배터리 온도 (0.1°C 단위). 못 읽는 기기는 0을 준다.
+        val temp = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)?.takeIf { it > 0 }?.let { it / 10f }
+        session.reportStatus(thermalStatus, percent, plugged, temp)
     }
 
     private fun createChannel() {

@@ -1,0 +1,14 @@
+<resources>
+    <!--
+        설정·기능 보기 화면. 반투명 창으로 선언해야 뒤의 미리보기 화면이 멈추지(onStop) 않는다.
+        멈추면 미리보기 Surface가 사라져 카메라를 다시 열게 되고, 그동안 OBS 영상이 끊긴다.
+        배경은 불투명하게 칠하므로 뒤가 비쳐 보이지는 않는다.
+    -->
+    <style name="Theme.LensBridge.Panel" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@color/panel_background</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

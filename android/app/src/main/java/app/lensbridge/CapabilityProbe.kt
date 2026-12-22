@@ -32,7 +32,7 @@ class CapabilityProbe(private val context: Context) {
             val parent = describeCamera(id, chars, physicalOf = null)
             cameras.put(parent)
             // 논리 카메라 뒤에 숨은 물리 카메라(광각·망원)도 개별로 기록한다
-            for (pid in chars.physicalCameraIds) {
+            for (pid in physicalIds(chars)) {
                 val entry = runCatching { describeCamera(pid, manager.getCameraCharacteristics(pid), id) }
                     .getOrElse { JSONObject().put("id", pid).put("physicalOf", id).put("facing", parent.optString("facing")) }
                 cameras.put(entry)
@@ -44,6 +44,8 @@ class CapabilityProbe(private val context: Context) {
             .put("protocol", Protocol.VERSION)
             .put("liveLens", true)
             .put("liveReconfig", true) // 해상도·FPS 등을 재연결 없이 바꿀 수 있음
+            .put("colorModes", true) // start/reconfigure의 color·range를 이해함
+            .put("pcLatency", true) // PC가 잰 지연(latency 메시지)을 폰 화면에 보여 줌
             .put("device", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
                 .put("model", Build.MODEL)
@@ -69,6 +71,10 @@ class CapabilityProbe(private val context: Context) {
             .put("logEpoch", DiagLog.epoch)
     }
 
+    /** 물리 렌즈 목록을 못 읽는 카메라가 하나 있어도 나머지는 보여 준다. */
+    private fun physicalIds(c: CameraCharacteristics): Set<String> =
+        runCatching { c.physicalCameraIds }.getOrDefault(emptySet())
+
     private fun describeCamera(id: String, c: CameraCharacteristics, physicalOf: String?): JSONObject {
         val o = JSONObject().put("id", id)
         if (physicalOf != null) o.put("physicalOf", physicalOf)
@@ -82,7 +88,7 @@ class CapabilityProbe(private val context: Context) {
 
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         o.put("logical", caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA))
-        o.put("physicalIds", JSONArray(c.physicalCameraIds.toList()))
+        o.put("physicalIds", JSONArray(physicalIds(c).toList()))
 
         val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
         o.put("ois", ois.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON))
@@ -111,6 +117,13 @@ class CapabilityProbe(private val context: Context) {
         } else {
             o.put("tenBit", false)
         }
+
+        val colors = ColorSupport.cameraModes(c)
+        o.put("colorModes", JSONArray(colors.map { it.wire }))
+        o.put("hlg", ColorMode.HLG in colors) // obs_data로 읽기 쉬운 스칼라 값
+        o.put("pq", ColorMode.PQ in colors)
+        val flicker = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        o.put("antiFlicker", JSONArray(AntiFlicker.entries.filter { it.cameraMode in flicker }.map { it.label }))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let {

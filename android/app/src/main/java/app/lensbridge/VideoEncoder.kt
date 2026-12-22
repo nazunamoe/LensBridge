@@ -65,11 +65,17 @@ class VideoEncoder(
                 // 인코더가 프레임을 쌓아 두지 않고 바로 내보내도록 (지연 최소화)
                 setInteger(MediaFormat.KEY_LATENCY, 1)
             }
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(
+                MediaFormat.KEY_COLOR_RANGE,
+                if (config.range == ColorRange.FULL) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED,
+            )
             if (config.hdr && config.isHevc) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                setInteger(
+                    MediaFormat.KEY_COLOR_TRANSFER,
+                    if (config.color == ColorMode.PQ) MediaFormat.COLOR_TRANSFER_ST2084 else MediaFormat.COLOR_TRANSFER_HLG,
+                )
             } else {
                 if (config.isHevc) {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
@@ -137,6 +143,7 @@ class VideoEncoder(
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                     }
                     index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        logOutputColor(codec.outputFormat)
                         // 대부분 CODEC_CONFIG 버퍼로도 오지만, csd로만 주는 인코더 대비
                         if (configData == null) configFromFormat(codec.outputFormat)?.let {
                             configData = it
@@ -169,6 +176,28 @@ class VideoEncoder(
             else -> 0L
         }
         sink.onPacket(info.presentationTimeUs, flags, framed)
+    }
+
+    /** 요청한 색과 인코더가 실제로 쓰겠다고 한 색이 다른 기기가 있어 로그로 남긴다. */
+    private fun logOutputColor(f: MediaFormat) {
+        fun key(k: String) = if (f.containsKey(k)) f.getInteger(k) else 0
+        val standard = when (key(MediaFormat.KEY_COLOR_STANDARD)) {
+            MediaFormat.COLOR_STANDARD_BT709 -> "BT.709"
+            MediaFormat.COLOR_STANDARD_BT2020 -> "BT.2020"
+            MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC -> "BT.601"
+            else -> "표시 없음"
+        }
+        val transfer = when (key(MediaFormat.KEY_COLOR_TRANSFER)) {
+            MediaFormat.COLOR_TRANSFER_HLG -> " HLG"
+            MediaFormat.COLOR_TRANSFER_ST2084 -> " PQ"
+            else -> ""
+        }
+        val range = when (key(MediaFormat.KEY_COLOR_RANGE)) {
+            MediaFormat.COLOR_RANGE_FULL -> " · Full"
+            MediaFormat.COLOR_RANGE_LIMITED -> " · Limited"
+            else -> ""
+        }
+        DiagLog.i(TAG, "인코더 출력 색: $standard$transfer$range (요청 ${config.color.label} · ${config.range.label})")
     }
 
     private fun configFromFormat(format: MediaFormat): ByteArray? {

@@ -2,6 +2,7 @@ package app.lensbridge
 
 import android.Manifest
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.PointF
 import android.hardware.camera2.CameraCharacteristics
@@ -15,6 +16,7 @@ import android.os.SystemClock
 import android.view.Surface
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
@@ -39,6 +41,28 @@ class StreamSession(
         val aeAfLocked: Boolean = false,
     )
     val lens = MutableStateFlow(LensState())
+
+    /** 폰 화면 정보 표시용. 송출 중 1초마다 갱신한다. */
+    data class Stats(
+        val fps: Float = 0f, val mbps: Float = 0f,
+        /** 센서가 찍은 순간 → 인코더가 내보낸 순간 (폰 안에서 걸린 시간). 잴 수 없으면 null */
+        val phoneMs: Int? = null,
+        /** 센서 → OBS 전체 지연 (PC가 재서 보내 준 값) */
+        val totalMs: Int? = null,
+        val tempC: Float? = null, val battery: Int = -1, val charging: Boolean = false,
+        val ois: Boolean = false, val eis: String = "off",
+    )
+    val stats = MutableStateFlow(Stats())
+    /** 원하는 색을 못 써서 바꿨을 때 그 이유 (설정 화면에 보여 준다). 없으면 빈 문자열. */
+    val colorNote = MutableStateFlow("")
+
+    // 인코더 스레드가 더하고 세션 스레드가 1초마다 차이를 읽는다
+    private val frameCount = AtomicLong()
+    private val byteCount = AtomicLong()
+    private val phoneLatencySumUs = AtomicLong()
+    private val phoneLatencyCount = AtomicLong()
+    private var statsAtMs = 0L
+
     private val thread = HandlerThread("lb-session").apply { start() }
     private val handler = Handler(thread.looper)
     // 카메라 열기·닫기는 카메라 서비스 응답을 기다리며 몇 초씩 막힐 수 있어 세션 스레드와 분리한다.
@@ -99,7 +123,23 @@ class StreamSession(
      * 기기에 저장해 두어 앱을 다시 켜도 처음 고를 때 멈췄다가 다시 시작하는 일을 반복하지 않는다.
      * (펌웨어가 바뀌면 다시 확인하도록 Build.FINGERPRINT별로 저장)
      */
-    private val prefs = context.getSharedPreferences("lensbridge", Context.MODE_PRIVATE)
+    private val settings = AppSettings(context)
+    private val prefs = settings.prefs
+    /** 설정 화면에서 바꾼 값을 송출 중에도 바로 적용한다. SharedPreferences가 약한 참조로 들고 있어 필드로 잡아 둔다. */
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        handler.post {
+            if (!closed) when (key) {
+                AppSettings.ANTI_FLICKER -> camera?.setAntiFlicker(settings.antiFlicker)
+                AppSettings.COLOR, AppSettings.RANGE -> applyColorSetting()
+            }
+        }
+    }
+
+    // 색: PC가 요청한 값. 폰 설정에서 직접 고르면 그 값이 이긴다.
+    private var pcColor = ColorMode.BT709
+    private var pcRange = ColorRange.LIMITED
+    /** 지원한다고 했지만 실제로는 카메라가 거부한 HDR. 렌즈나 색 설정을 바꾸기 전까지 BT.709로 보낸다. */
+    private var hdrBlocked = false
     private val stallPrefKey = "previewStalls:" + Build.FINGERPRINT
     private val previewStalls = prefs.getStringSet(stallPrefKey, emptySet())!!.toMutableSet()
     private fun lensKey(config: StreamConfig) = config.cameraId + "/" + (config.physicalCameraId ?: "")
@@ -108,6 +148,7 @@ class StreamSession(
     private var logsRequested = false
 
     init {
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
         DiagLog.listener = { line -> handler.post { if (logsRequested) send(logMessage(line)) } }
         if (previewStalls.isNotEmpty()) DiagLog.i(TAG, "미리보기 없이 쓰는 렌즈(저장됨): $previewStalls")
     }
@@ -254,6 +295,7 @@ class StreamSession(
                 changeLens(cfg.cameraId, cfg.physicalCameraId, cfg.zoom)
             }
             "setBitrate" -> changeBitrate(msg.optInt("bitrateKbps", 0))
+            "latency" -> stats.value = stats.value.copy(totalMs = msg.optInt("ms", -1).takeIf { it in 0..5000 })
             "ping" -> send(
                 JSONObject()
                     .put("type", "pong")
@@ -351,20 +393,76 @@ class StreamSession(
             return
         }
         userBitrateKbps = req.bitrateKbps
+        if (req.color != pcColor || req.cameraId != cfg.cameraId || req.physicalCameraId != cfg.physicalCameraId)
+            hdrBlocked = false
+        pcColor = req.color
+        pcRange = req.range
         val applied = (req.bitrateKbps * thermalFactor).roundToInt().coerceAtLeast(500)
-        val next = cfg.copy(
+        val next = colored(cfg.copy(
             width = req.width, height = req.height, fps = req.fps, stabilization = req.stabilization,
-            oisWithEis = req.oisWithEis, hdr = req.hdr, cameraId = req.cameraId,
+            oisWithEis = req.oisWithEis, cameraId = req.cameraId,
             physicalCameraId = req.physicalCameraId, zoom = req.zoom, bitrateKbps = applied,
-        )
+        ))
         if (next.copy(bitrateKbps = 0) == cfg.copy(bitrateKbps = 0)) {
             changeBitrate(req.bitrateKbps)
             return
         }
         DiagLog.i(TAG, "설정 바로 적용 (재연결 없음): ${next.width}x${next.height}@${next.fps}, " +
-            "${next.bitrateKbps} kbps, 안정화 ${next.stabilization.wire}, HDR ${next.hdr}")
+            "${next.bitrateKbps} kbps, 안정화 ${next.stabilization.wire}, 색 ${next.color.label} ${next.range.label}")
         recovering = false
         replaceEncoder(next)
+    }
+
+    // ---------------------------------------------------------------- 색
+
+    /**
+     * 원하는 색(폰 설정 > PC 요청)을 이 렌즈·코덱으로 낼 수 있는지 보고 설정에 넣는다.
+     * 못 쓰면 송출을 끊지 않고 BT.709로 보내고 이유를 알린다.
+     */
+    private fun colored(cfg: StreamConfig): StreamConfig {
+        val want = settings.color ?: pcColor
+        val why = when {
+            !want.isHdr -> null
+            !cfg.isHevc -> "${want.label}은(는) HEVC에서만 됩니다. OBS에서 코덱을 HEVC로 바꾸세요"
+            hdrBlocked -> "이 렌즈·해상도·FPS·보정 조합에서는 ${want.label} 촬영을 시작하지 못했습니다"
+            else -> ColorSupport.whyNot(context, cfg.cameraId, cfg.physicalCameraId, want)
+        }
+        val note = if (why == null) "" else "$why · BT.709로 보냅니다"
+        if (note != colorNote.value) {
+            colorNote.value = note
+            if (note.isNotEmpty()) {
+                DiagLog.w(TAG, note)
+                send(JSONObject().put("type", "notice").put("message", note))
+            }
+        }
+        val mode = if (why == null) want else ColorMode.BT709
+        // HDR은 Limited만 쓴다 (Full HDR은 받는 쪽 프로그램이 제대로 처리하지 못하는 경우가 많다)
+        return cfg.copy(color = mode, range = if (mode.isHdr) ColorRange.LIMITED else settings.range ?: pcRange)
+    }
+
+    /** 폰 설정 화면에서 색을 바꿨다. 송출 중이면 인코더만 새로 만든다. */
+    private fun applyColorSetting() {
+        val cfg = current
+        if (cfg == null) {
+            colorNote.value = ""
+            return
+        }
+        hdrBlocked = false
+        val next = colored(cfg)
+        if (next == cfg) return
+        DiagLog.i(TAG, "색 변경: ${cfg.color.label} ${cfg.range.label} → ${next.color.label} ${next.range.label}")
+        recovering = false
+        replaceEncoder(next)
+    }
+
+    /** HDR로 카메라나 인코더를 시작하지 못했으면 BT.709로 바꿔 이어 간다. 바꿨으면 true. */
+    private fun fallBackToSdr(reason: String): Boolean {
+        val cfg = current ?: return false
+        if (!cfg.color.isHdr || hdrBlocked || !(pending != null || changingFormat)) return false
+        DiagLog.w(TAG, "HDR 시작 실패: $reason")
+        hdrBlocked = true
+        replaceEncoder(colored(cfg))
+        return true
     }
 
     // Keep the control/video sockets and codec. New parameter sets precede the first keyframe.
@@ -376,6 +474,7 @@ class StreamSession(
         pending = null
         encoder?.let(::stopEncoderAfterCamera)
         encoder = null
+        current = config
         try {
             videoSender.requireKeyframe()
             val enc = VideoEncoder(config, this)
@@ -461,12 +560,19 @@ class StreamSession(
         }
         recovering = false
         DiagLog.i(TAG, "렌즈 변경 요청: ${lensKey(cfg)} → $id/${physical ?: ""}")
-        openCamera(cfg.copy(cameraId = id, physicalCameraId = physical, zoom = zoom))
+        hdrBlocked = false // 렌즈가 바뀌면 HDR을 다시 시도한다
+        val next = colored(cfg.copy(cameraId = id, physicalCameraId = physical, zoom = zoom))
+        // 렌즈마다 낼 수 있는 색이 다를 수 있다. 색이 바뀌면 인코더도 새로 만들어야 한다.
+        if (next.color != cfg.color) replaceEncoder(next) else openCamera(next)
     }
 
-    private fun startStream(config: StreamConfig) {
-        DiagLog.i(TAG, "송출 시작 요청: ${config.toJson()}")
+    private fun startStream(request: StreamConfig, retry: Boolean = false) {
+        DiagLog.i(TAG, "송출 시작 요청: ${request.toJson()}")
         stopStream()
+        pcColor = request.color
+        pcRange = request.range
+        if (!retry) hdrBlocked = false
+        val config = colored(request)
         try {
             val enc = VideoEncoder(config, this)
             encoder = enc
@@ -481,7 +587,13 @@ class StreamSession(
             openCamera(config)
             handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
         } catch (e: Exception) {
-            fail("시작 실패: ${e.message}")
+            if (config.color.isHdr && !hdrBlocked) {
+                DiagLog.w(TAG, "HDR 인코더 시작 실패", e)
+                hdrBlocked = true
+                startStream(request, retry = true)
+            } else {
+                fail("시작 실패: ${e.message}")
+            }
         }
     }
 
@@ -529,6 +641,7 @@ class StreamSession(
                     camEvents.owner = it
                     camera = it
                     it.restoreFocus(focusPoint, aeAfLocked)
+                    it.setAntiFlicker(settings.antiFlicker)
                     it.open(config, target, enc.inputSurface, stab)
                 }
             }
@@ -562,6 +675,7 @@ class StreamSession(
     private val watchdog: Runnable = object : Runnable {
         override fun run() {
             if (closed || current == null) return
+            updateStats()
             val idle = SystemClock.elapsedRealtime() - lastPacketMs
             if (pending == null && !changingFormat && encoder != null && idle > ENCODER_STALL_MS) {
                 lastPacketMs = SystemClock.elapsedRealtime() // 복구하는 동안 거듭 부르지 않게
@@ -569,6 +683,22 @@ class StreamSession(
             }
             handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
         }
+    }
+
+    private fun updateStats() {
+        val now = SystemClock.elapsedRealtime()
+        val seconds = (now - statsAtMs) / 1000f
+        val first = statsAtMs == 0L
+        statsAtMs = now
+        val frames = frameCount.getAndSet(0)
+        val bytes = byteCount.getAndSet(0)
+        val count = phoneLatencyCount.getAndSet(0)
+        val sum = phoneLatencySumUs.getAndSet(0)
+        if (first || seconds <= 0f) return
+        stats.value = stats.value.copy(
+            fps = frames / seconds, mbps = bytes * 8 / seconds / 1e6f,
+            phoneMs = if (count > 0) (sum / count / 1000).toInt() else null,
+        )
     }
 
     /** 멈춘 인코더는 입력 버퍼를 돌려주지 않아 카메라만 다시 열어서는 안 풀린다. 인코더째 새로 만든다. */
@@ -620,6 +750,8 @@ class StreamSession(
         pending = null
         recovering = false
         lens.value = LensState()
+        statsAtMs = 0L
+        stats.value = stats.value.copy(fps = 0f, mbps = 0f, phoneMs = null, totalMs = null)
         val cam = camera
         val enc = encoder
         camera = null
@@ -634,6 +766,7 @@ class StreamSession(
         handler.post {
             closed = true
             DiagLog.listener = null
+            prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
             val old = control
             control = null
             old?.close()
@@ -652,6 +785,16 @@ class StreamSession(
 
     override fun onPacket(ptsUs: Long, flags: Long, framed: ByteArray) {
         lastPacketMs = SystemClock.elapsedRealtime()
+        byteCount.addAndGet(framed.size.toLong())
+        if (flags and Protocol.FLAG_CONFIG == 0L) {
+            frameCount.incrementAndGet()
+            // 카메라 타임스탬프가 다른 시계를 쓰는 기기에서는 말이 안 되는 값이 나오므로 뺀다
+            val latency = SystemClock.elapsedRealtimeNanos() / 1000 - ptsUs
+            if (latency in 0..5_000_000) {
+                phoneLatencySumUs.addAndGet(latency)
+                phoneLatencyCount.incrementAndGet()
+            }
+        }
         // 비워 둔 앞 12바이트에 헤더를 써서 복사 없이 보낸다
         ByteBuffer.wrap(framed, 0, VideoEncoder.HEADER_ROOM)
             .putLong((ptsUs and Protocol.PTS_MASK) or flags)
@@ -681,6 +824,7 @@ class StreamSession(
     }
 
     override fun onStabilizationApplied(ois: Boolean, videoMode: String) {
+        stats.value = stats.value.copy(ois = ois, eis = videoMode)
         send(JSONObject().put("type", "stabilization").put("ois", ois).put("videoMode", videoMode))
     }
 
@@ -723,6 +867,7 @@ class StreamSession(
 
     override fun onCameraError(message: String) {
         DiagLog.e(TAG, message)
+        if (fallBackToSdr(message)) return
         val previous = lastGood
         if (!recovering && previous != null) {
             recovering = true
@@ -737,8 +882,12 @@ class StreamSession(
     // ---------------------------------------------------------------- 상태·발열
 
     /** StreamService가 5초마다 부른다. */
-    fun reportStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
-        handler.post { if (!closed) updateStatus(thermalStatus, batteryPercent, charging) }
+    fun reportStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean, tempC: Float?) {
+        handler.post {
+            if (closed) return@post
+            stats.value = stats.value.copy(battery = batteryPercent, charging = charging, tempC = tempC)
+            updateStatus(thermalStatus, batteryPercent, charging)
+        }
     }
 
     private fun updateStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
