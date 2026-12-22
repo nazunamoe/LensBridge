@@ -54,7 +54,7 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"hello","version":1,"client":"obs-plugin/0.1"}
 {"type":"start","cameraId":"0","width":1920,"height":1080,"fps":60,
  "codec":"hevc","bitrateKbps":30000,"stabilization":"preview","hdr":false,
- "zoom":1.0,"physicalCameraId":null}
+ "color":"bt709","range":"limited","zoom":1.0,"physicalCameraId":null}
 {"type":"stop"}
 {"type":"requestKeyframe"}
 {"type":"setBitrate","bitrateKbps":20000}
@@ -67,9 +67,22 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"setAeAfLock","lock":true}
 {"type":"setAeAfLock","toggle":true}
 {"type":"resetFocus"}
+{"type":"latency","ms":62}
 ```
 
 `stabilization`: `off` | `ois` | `preview` | `video`
+
+색:
+- `color`: `bt709` (SDR) | `hlg` (BT.2020 HLG) | `pq` (BT.2020 PQ, HDR10). HDR은 10비트 HEVC에서만 된다.
+  `color` 가 없고 `hdr:true` 면 `hlg` 로 본다 (예전 플러그인). `hdr` 는 `color != bt709` 와 같다.
+- `range`: `limited` | `full`. HDR에서는 항상 `limited`.
+- **폰 설정 화면에서 색을 직접 고르면 폰 값이 이긴다.** `started.applied` 의 `color`·`range` 가 실제로 쓴 값이다.
+- 렌즈·코덱이 그 색을 못 내거나 카메라가 거부하면 폰은 송출을 끊지 않고 `bt709` 로 보내고 `notice` 로 이유를 알린다.
+- OBS 플러그인은 요청한 색이 아니라 **영상에 표시된 색**(SPS VUI)으로 화면을 만든다. 인코더가 범위 표시를 잘못하는
+  폰은 OBS 속성 "색 범위 읽기" 로 바로잡는다.
+- 카메라별로 낼 수 있는 색: `capabilities.cameras[].colorModes` (`["bt709","hlg","pq"]`), 스칼라 값 `hlg`·`pq`.
+
+`latency`: PC가 잰 센서→OBS 평균 지연. `capabilities.pcLatency` 가 true일 때만 5초마다 보내고, 폰 화면 정보 표시에 쓴다.
 
 렌즈 선택:
 - `zoom`: 줌 배율. 논리 카메라는 배율에 따라 광각·메인·망원을 스스로 바꾼다 (`CONTROL_ZOOM_RATIO`, API 30+;

@@ -218,7 +218,9 @@ def main() -> int:
     p.add_argument("--bitrate", type=int, default=30000, help="kbps")
     p.add_argument("--stab", choices=["off", "ois", "preview", "video"], default="preview")
     p.add_argument("--no-ois-with-eis", action="store_true", help="EIS 사용 시 OIS를 끈다")
-    p.add_argument("--hdr", action="store_true", help="10비트 HLG (HEVC)")
+    p.add_argument("--hdr", action="store_true", help="10비트 HLG (HEVC). --color hlg 와 같음")
+    p.add_argument("--color", choices=["bt709", "hlg", "pq"], help="색 공간 (hlg·pq는 10비트 HEVC)")
+    p.add_argument("--range", choices=["limited", "full"], default="limited", help="색 범위")
     p.add_argument("--zoom", type=float, default=1.0, help="줌 배율 (논리 카메라는 배율로 렌즈 자동 전환)")
     p.add_argument("--physical", help="논리 카메라 안의 물리 렌즈 ID로 고정 (--probe 의 '물리(...)' 항목)")
     p.add_argument("--zoom-sweep", help="스트리밍 중 2초마다 바꿀 줌 배율 목록, 예: 0.6,1,3")
@@ -228,6 +230,9 @@ def main() -> int:
     p.add_argument("--seconds", type=float, default=0, help="이 시간 후 종료 (0 = Ctrl+C 까지)")
     args = p.parse_args()
 
+    color = args.color or ("hlg" if args.hdr else "bt709")
+    if color != "bt709":
+        args.codec = "hevc"
     width, height = (int(v) for v in args.size.lower().split("x"))
 
     adb = None
@@ -298,7 +303,7 @@ def main() -> int:
         ctrl.send({
             "type": "start", "cameraId": args.camera, "width": width, "height": height, "fps": args.fps,
             "codec": args.codec, "bitrateKbps": args.bitrate, "stabilization": args.stab,
-            "oisWithEis": not args.no_ois_with_eis, "hdr": args.hdr,
+            "oisWithEis": not args.no_ois_with_eis, "hdr": color != "bt709", "color": color, "range": args.range,
             "zoom": args.zoom, "physicalCameraId": args.physical,
         })
 

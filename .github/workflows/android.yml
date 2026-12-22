@@ -42,6 +42,20 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
 
+      # 설정 화면을 실제로 띄워 눌러 보고 스크린샷을 남긴다 (Robolectric)
+      - name: 화면 테스트
+        working-directory: android
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: |
+            android/app/build/screenshots/*.png
+            android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
       # 배포용 APK: 서명 키는 저장소 시크릿에만 둔다 (LB_RELEASE_KEYSTORE_BASE64 = PKCS12 키스토어 base64,
       # LB_RELEASE_STORE_PASSWORD, LB_RELEASE_KEY_ALIAS, LB_RELEASE_KEY_PASSWORD).
       # 시크릿이 없으면 서명 없이 빌드만 해서 release 전용 오류(lintVital 등)를 미리 잡는다.
