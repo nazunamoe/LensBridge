@@ -87,7 +87,8 @@ struct Settings {
 	int bitrate_kbps = 30000;
 	std::string stabilization = "preview";
 	bool ois_with_eis = true;
-	bool hdr = false;
+	std::string color = "bt709"; // bt709 | hlg | pq
+	std::string range = "limited"; // limited | full
 	bool hw_decode = true;
 	bool phone_mic = true;
 
@@ -103,7 +104,7 @@ struct Settings {
 		return adb_path == o.adb_path && serial == o.serial && port == o.port &&
 		       width == o.width && height == o.height && fps == o.fps &&
 		       codec == o.codec && bitrate_kbps == o.bitrate_kbps && stabilization == o.stabilization &&
-		       ois_with_eis == o.ois_with_eis && hdr == o.hdr && hw_decode == o.hw_decode &&
+		       ois_with_eis == o.ois_with_eis && color == o.color && range == o.range && hw_decode == o.hw_decode &&
 		       phone_mic == o.phone_mic;
 	}
 };
@@ -188,7 +189,17 @@ public:
 		s.bitrate_kbps = int(obs_data_get_int(data, "bitrate"));
 		s.stabilization = obs_data_get_string(data, "stabilization");
 		s.ois_with_eis = obs_data_get_bool(data, "ois_with_eis");
-		s.hdr = obs_data_get_bool(data, "hdr");
+		s.color = obs_data_get_string(data, "color");
+		if (s.color != "hlg" && s.color != "pq")
+			s.color = "bt709";
+		s.range = std::string(obs_data_get_string(data, "range")) == "full" ? "full" : "limited";
+		if (s.color != "bt709") {
+			s.codec = "hevc"; // HDR(10비트)은 HEVC에서만 된다
+			s.range = "limited";
+		}
+		// 받은 영상의 색 범위를 어떻게 읽을지: 폰에 보내지 않고 바로 적용한다
+		const std::string read_range = obs_data_get_string(data, "read_range");
+		read_range_ = read_range == "limited" ? 1 : read_range == "full" ? 2 : 0;
 		s.hw_decode = obs_data_get_bool(data, "hw_decode");
 		s.phone_mic = obs_data_get_bool(data, "phone_mic");
 		// 소리 미세 조정은 연결과 상관없이 바로 적용한다 (same_stream 비교에 넣지 않음)
@@ -201,7 +212,7 @@ public:
 		}
 		const bool lens_changed = s.camera_id != old.camera_id || s.physical_id != old.physical_id;
 		if (!s.same_stream(old) && s.same_connection(old) && streaming_ && live_reconfig_) {
-			// 해상도·FPS·비트레이트·안정화·HDR: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
+			// 해상도·FPS·비트레이트·안정화·색: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
 			ObsData cmd(obs_data_create());
 			obs_data_set_string(cmd.d, "type", "reconfigure");
 			obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
@@ -214,7 +225,9 @@ public:
 			obs_data_set_int(cmd.d, "bitrateKbps", s.bitrate_kbps);
 			obs_data_set_string(cmd.d, "stabilization", s.stabilization.c_str());
 			obs_data_set_bool(cmd.d, "oisWithEis", s.ois_with_eis);
-			obs_data_set_bool(cmd.d, "hdr", s.hdr);
+			obs_data_set_bool(cmd.d, "hdr", s.color != "bt709"); // color를 모르는 예전 앱용
+			obs_data_set_string(cmd.d, "color", s.color.c_str());
+			obs_data_set_string(cmd.d, "range", s.range.c_str());
 			switch_until_ms_ = now_ms() + kSwitchStallMs;
 			if (send_control(obs_data_get_json(cmd.d))) {
 				LB_LOG(LOG_INFO, "설정 바로 적용 (재연결 없음): %dx%d@%d, %d kbps, 안정화 %s", s.width, s.height,
@@ -355,6 +368,10 @@ private:
 	std::vector<AdbDevice> devices_cache_;
 	std::atomic<bool> streaming_{false};
 	std::atomic<bool> live_lens_{false};
+	std::atomic<bool> pc_latency_{false}; // 폰 앱이 latency 메시지를 화면에 보여 줌 (capabilities.pcLatency)
+	std::atomic<int> read_range_{0};      // 색 범위 읽기: 0 영상 표시대로, 1 Limited, 2 Full
+	int color_key_ = -1;                  // 마지막으로 로그에 남긴 색 (영상 스레드 전용)
+	std::string color_text_;              // 지금 받는 색 (mutex_)
 	std::atomic<bool> live_reconfig_{false}; // 폰 앱이 reconfigure를 지원 (capabilities.liveReconfig)
 	// 다시 연결할 때 건너뛸 확인 (worker 스레드만 쓴다)
 	std::string adb_checked_path_;
@@ -532,7 +549,9 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		obs_data_set_int(start.d, "bitrateKbps", s.bitrate_kbps);
 		obs_data_set_string(start.d, "stabilization", s.stabilization.c_str());
 		obs_data_set_bool(start.d, "oisWithEis", s.ois_with_eis);
-		obs_data_set_bool(start.d, "hdr", s.hdr);
+		obs_data_set_bool(start.d, "hdr", s.color != "bt709"); // color를 모르는 예전 앱용
+		obs_data_set_string(start.d, "color", s.color.c_str());
+		obs_data_set_string(start.d, "range", s.range.c_str());
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
 		send_control(obs_data_get_json(start.d));
 
@@ -725,6 +744,7 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 
 				live_lens_ = obs_data_get_bool(msg.d, "liveLens");
 				live_reconfig_ = obs_data_get_bool(msg.d, "liveReconfig");
+				pc_latency_ = obs_data_get_bool(msg.d, "pcLatency");
 				bool refresh;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
@@ -877,8 +897,18 @@ void LensBridgeSource::handle_control(const std::string &line)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			lens = lens_;
+			if (!color_text_.empty())
+				lens += (lens.empty() ? "" : " · ") + color_text_;
 		}
 		std::string latency = latency_text();
+		if (pc_latency_ && !latency.empty()) {
+			int64_t ms;
+			{
+				std::lock_guard<std::mutex> lock(latency_mutex_);
+				ms = latency_.avg_us() / 1000;
+			}
+			send_control("{\"type\":\"latency\",\"ms\":" + std::to_string(ms) + "}");
+		}
 		const int64_t audio_ms = audio_delay_ms_.load();
 		if (audio_ms != INT64_MIN) {
 			char a[64];
@@ -995,12 +1025,34 @@ void LensBridgeSource::output_frame(const AVFrame *frame, int64_t pts_us)
 	out.height = uint32_t(frame->height);
 	out.format = format;
 
-	const bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+	// 색은 요청한 값이 아니라 영상에 표시된 값(SPS의 VUI)을 따른다. 폰이 다른 색으로 보낼 수도 있다.
+	bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+	const int read_range = read_range_.load();
+	if (read_range)
+		full = read_range == 2; // 표시가 실제와 다른 폰: 사용자가 정한 대로 읽는다
 	const video_range_type range = full ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
 	video_colorspace cs = VIDEO_CS_709;
+	const char *cs_name = "BT.709";
 	if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
 		cs = VIDEO_CS_2100_HLG;
 		out.trc = VIDEO_TRC_HLG;
+		cs_name = "BT.2020 HLG";
+	} else if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+		cs = VIDEO_CS_2100_PQ;
+		out.trc = VIDEO_TRC_PQ;
+		out.max_luminance = 1000; // 폰은 최대 밝기를 알려 주지 않는다. HDR10 영상의 일반적인 값
+		cs_name = "BT.2020 PQ";
+	} else if (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG) {
+		cs = VIDEO_CS_601;
+		cs_name = "BT.601";
+	}
+	const int color_key = int(cs) * 8 + (full ? 1 : 0) + read_range * 2;
+	if (color_key != color_key_) {
+		color_key_ = color_key;
+		const std::string text = std::string(cs_name) + (full ? " Full" : " Limited");
+		LB_LOG(LOG_INFO, "받는 색: %s%s", text.c_str(), read_range ? " (범위는 OBS 설정으로 고정)" : "");
+		std::lock_guard<std::mutex> lock(mutex_);
+		color_text_ = text;
 	}
 	video_format_get_parameters_for_format(cs, range, format, out.color_matrix, out.color_range_min,
 					       out.color_range_max);
@@ -1267,6 +1319,7 @@ obs_properties_t *LensBridgeSource::properties()
 	bool any_cam = false;
 	double zoom_min = 0.5, zoom_max = 10.0;
 	bool zoom_known = false;
+	bool colors_known = false, has_hlg = false, has_pq = false;
 	if (!caps.empty()) {
 		ObsData msg(obs_data_create_from_json(caps.c_str()));
 		obs_data_array_t *cams = msg.d ? obs_data_get_array(msg.d, "cameras") : nullptr;
@@ -1299,6 +1352,11 @@ obs_properties_t *LensBridgeSource::properties()
 			// 물리 렌즈는 "논리ID/물리ID" 로 보내 폰이 논리 카메라를 열고 렌즈를 지정하게 한다
 			const std::string value = parent.empty() ? id : parent + "/" + id;
 			found_camera |= value == selected;
+			if (value == selected && obs_data_has_user_value(c, "hlg")) {
+				colors_known = true;
+				has_hlg = obs_data_get_bool(c, "hlg");
+				has_pq = obs_data_get_bool(c, "pq");
+			}
 			if (value != "0")
 				obs_property_list_add_string(cam, label.c_str(), value.c_str());
 			any_cam = true;
@@ -1357,7 +1415,31 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_t *ois_eis = obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
 	obs_property_set_long_description(ois_eis, T("OisWithEis.Description"));
 
-	obs_properties_add_bool(props, "hdr", T("Hdr"));
+	obs_property_t *color = obs_properties_add_list(props, "color", T("Color"), OBS_COMBO_TYPE_LIST,
+							OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(color, T("Color.709"), "bt709");
+	obs_property_list_add_string(color, T("Color.Hlg"), "hlg");
+	obs_property_list_add_string(color, T("Color.Pq"), "pq");
+	if (colors_known) {
+		// 지금 고른 렌즈가 못 내는 색은 고를 수 없게 한다
+		obs_property_list_item_disable(color, 1, !has_hlg && s.color != "hlg");
+		obs_property_list_item_disable(color, 2, !has_pq && s.color != "pq");
+	}
+	obs_property_set_long_description(color, T("Color.Description"));
+
+	obs_property_t *range = obs_properties_add_list(props, "range", T("Range"), OBS_COMBO_TYPE_LIST,
+							OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(range, T("Range.Limited"), "limited");
+	obs_property_list_add_string(range, T("Range.Full"), "full");
+	obs_property_set_long_description(range, T("Range.Description"));
+
+	obs_property_t *read_range = obs_properties_add_list(props, "read_range", T("ReadRange"), OBS_COMBO_TYPE_LIST,
+							     OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(read_range, T("ReadRange.Auto"), "auto");
+	obs_property_list_add_string(read_range, "Limited", "limited");
+	obs_property_list_add_string(read_range, "Full", "full");
+	obs_property_set_long_description(read_range, T("ReadRange.Description"));
+
 	obs_property_t *mic = obs_properties_add_bool(props, "phone_mic", T("PhoneMic"));
 	obs_property_set_long_description(mic, T("PhoneMic.Description"));
 	obs_property_t *av = obs_properties_add_int_slider(props, "av_offset", T("AvOffset"), -300, 300, 5);
@@ -1386,6 +1468,9 @@ static const char *lb_get_name(void *)
 
 static void *lb_create(obs_data_t *settings, obs_source_t *source)
 {
+	// 예전 버전의 "10비트 HLG" 체크 → 색 공간 목록으로 옮긴다
+	if (!obs_data_has_user_value(settings, "color") && obs_data_get_bool(settings, "hdr"))
+		obs_data_set_string(settings, "color", "hlg");
 	return new LensBridgeSource(settings, source);
 }
 
@@ -1417,7 +1502,9 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate", 30000);
 	obs_data_set_default_string(settings, "stabilization", "preview");
 	obs_data_set_default_bool(settings, "ois_with_eis", true);
-	obs_data_set_default_bool(settings, "hdr", false);
+	obs_data_set_default_string(settings, "color", "bt709");
+	obs_data_set_default_string(settings, "range", "limited");
+	obs_data_set_default_string(settings, "read_range", "auto");
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_bool(settings, "phone_mic", true);
 	obs_data_set_default_int(settings, "av_offset", 0);
