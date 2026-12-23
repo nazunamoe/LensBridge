@@ -15,9 +15,12 @@ android {
         // 프리뷰 EIS(PREVIEW_STABILIZATION)는 33+ 기기에서만 런타임으로 켠다
         minSdk = 29
         targetSdk = 35
-        // CI 빌드는 실행 번호를 versionCode로 써서 빌드마다 올라가게 하고, versionName에 커밋을 붙인다.
+        // CI 빌드는 2026-01-01부터 지난 분을 versionCode로 써서 빌드마다 올라가게 하고, versionName에 커밋을 붙인다.
+        // 실행 번호(GITHUB_RUN_NUMBER)는 워크플로마다 따로 세므로 쓰지 않는다: 배포(release.yml) APK의 번호가
+        // 평소 빌드보다 낮아져 "다운그레이드"로 설치가 거부된다.
         // 폰에 어느 빌드가 깔렸는지 OBS 로그(앱 버전)로 바로 알 수 있다.
-        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionCode = if (System.getenv("GITHUB_ACTIONS") == "true")
+            ((System.currentTimeMillis() - 1_767_225_600_000L) / 60_000L).toInt() else 1
         // 태그 배포(release.yml)는 LB_VERSION(예: 0.2.0)을 그대로 쓴다
         versionName = System.getenv("LB_VERSION")?.takeIf { it.isNotBlank() }
             ?: ("0.1.0" + (System.getenv("GITHUB_SHA")?.take(7)?.let { "+$it" } ?: "-local"))

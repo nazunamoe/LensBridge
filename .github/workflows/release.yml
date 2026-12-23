@@ -124,6 +124,10 @@ jobs:
           3. OBS → 소스 추가 → **LensBridge (안드로이드 USB 카메라)**
 
           EOF
+          # 버전별로 손으로 쓴 변경 내용이 있으면 맨 위에 둔다
+          if [ -f "docs/releases/$TAG.md" ]; then
+            { cat "docs/releases/$TAG.md"; echo; cat notes.md; } > notes.tmp && mv notes.tmp notes.md
+          fi
           cat notes.md
 
       - name: Release 만들기
