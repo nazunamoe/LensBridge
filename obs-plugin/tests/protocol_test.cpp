@@ -144,6 +144,36 @@ static void test_latency_stats()
 	CHECK(s.count() == 3 && s.min_us() == 50'000 && s.avg_us() == 66'666);
 }
 
+static void test_audio_aligner()
+{
+	const uint32_t rate = 48000, frames = 480; // 10 ms 패킷
+	const int64_t ms = 1'000'000;
+	AudioAligner a; // 문턱 15 ms
+	auto p = a.next(1000 * ms, frames, rate);
+	CHECK(p.reset && p.ts == uint64_t(1000 * ms));
+	// 정상: 10 ms씩 이어짐 → 그대로
+	p = a.next(1010 * ms, frames, rate);
+	CHECK(!p.spliced() && p.ts == uint64_t(1010 * ms));
+	// 작은 흔들림(5 ms)은 무시하고 이어 붙인다
+	p = a.next(1025 * ms, frames, rate);
+	CHECK(!p.spliced() && p.ts == uint64_t(1020 * ms));
+	// 영상 지연이 60 ms 늘어 소리를 60 ms 늦춰야 함 → 무음 60 ms(2880 프레임) 삽입
+	p = a.next(1030 * ms + 60 * ms, frames, rate);
+	CHECK(p.silence_frames == 2880 && p.drop_frames == 0 && p.ts == uint64_t(1030 * ms));
+	CHECK(a.applied_ns() == 60 * ms);
+	// 그다음은 다시 이어짐
+	p = a.next(1100 * ms, frames, rate);
+	CHECK(!p.spliced() && p.ts == uint64_t(1100 * ms));
+	// 지연이 25 ms 줄어 소리를 당겨야 함 → 앞 10 ms(패킷 전체) 버리고, 다음 패킷에서 나머지 15 ms
+	p = a.next(1110 * ms - 25 * ms, frames, rate);
+	CHECK(p.drop_frames == 480);
+	p = a.next(1120 * ms - 25 * ms, frames, rate);
+	CHECK(p.drop_frames == 720 - 480 || p.drop_frames == 0); // 남은 15 ms는 문턱 경계: 버리거나 그대로
+	// 2초 넘게 벗어나면 새로 시작
+	p = a.next(9000 * ms, frames, rate);
+	CHECK(p.reset && p.ts == uint64_t(9000 * ms));
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -155,6 +185,7 @@ int main()
 	test_adb_devices();
 	test_clock_sync();
 	test_latency_stats();
+	test_audio_aligner();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);
 		return EXIT_FAILURE;

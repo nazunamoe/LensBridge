@@ -115,7 +115,7 @@ class Device:
                     vs = cam["videoStabilization"]
                     effective = stab if (stab in ("off", "ois") or (stab == "preview" and "preview" in vs)
                                          or (stab == "video" and "on" in vs)) else ("ois" if cam["ois"] else "off")
-                    applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr")}
+                    applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "color", "range")}
                     applied["stabilization"] = effective
                     self.send_control({"type": "started", "applied": applied})
                     self.send_control({"type": "stabilization", "ois": cam["ois"] and effective != "off",
@@ -125,7 +125,7 @@ class Device:
                     self.streaming.set()
                 elif t == "reconfigure" and self.config:
                     self.config.update(msg)
-                    applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "stabilization")}
+                    applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "color", "range", "stabilization")}
                     self.log(f"설정 바로 적용: {applied}")
                     self.send_control({"type": "started", "applied": applied})
                     self.fixed = msg.get("physicalCameraId") or None
@@ -152,6 +152,8 @@ class Device:
                 elif t == "stop":
                     self.streaming.clear()
                     self.send_control({"type": "stopped"})
+                elif t == "latency":
+                    pass  # 폰 화면 정보 표시용
                 elif t == "ping":
                     self.send_control({"type": "pong", "t": msg.get("t"), "deviceUs": time.monotonic_ns() // 1000})
         # 이전 세션의 control이 늦게 닫혀도 새 세션의 스트림을 끊지 않도록 자기 소켓일 때만 정리

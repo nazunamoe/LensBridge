@@ -46,13 +46,16 @@ data class StreamConfig(
      * 둘 중 하나만 켜기를 권한다. 기기마다 결과가 달라서 Phase 0에서 비교하도록 옵션으로 둔다.
      */
     val oisWithEis: Boolean = true,
-    val hdr: Boolean = false,
+    val color: ColorMode = ColorMode.BT709,
+    val range: ColorRange = ColorRange.LIMITED,
     /** 줌 배율. 논리 카메라에서는 배율에 따라 폰이 광각/메인/망원 렌즈를 알아서 바꾼다. */
     val zoom: Float = 1.0f,
     /** 논리 카메라 안의 특정 물리 렌즈로 고정 (null = 자동). */
     val physicalCameraId: String? = null,
 ) {
     val isHevc: Boolean get() = codec.equals("hevc", ignoreCase = true) || codec.equals("h265", ignoreCase = true)
+
+    val hdr: Boolean get() = color.isHdr
 
     fun toJson(): JSONObject = JSONObject()
         .put("cameraId", cameraId)
@@ -64,6 +67,8 @@ data class StreamConfig(
         .put("stabilization", stabilization.wire)
         .put("oisWithEis", oisWithEis)
         .put("hdr", hdr)
+        .put("color", color.wire)
+        .put("range", range.wire)
         .put("zoom", zoom.toDouble())
         .put("physicalCameraId", physicalCameraId ?: JSONObject.NULL)
 
@@ -85,7 +90,10 @@ data class StreamConfig(
                 bitrateKbps = o.optInt("bitrateKbps", d.bitrateKbps).coerceIn(500, 200_000),
                 stabilization = StabilizationMode.fromWire(o.optString("stabilization", d.stabilization.wire)),
                 oisWithEis = o.optBoolean("oisWithEis", d.oisWithEis),
-                hdr = o.optBoolean("hdr", d.hdr),
+                // color가 없는 예전 플러그인은 hdr만 보낸다 (HLG)
+                color = ColorMode.fromWire(o.optString("color"))
+                    ?: if (o.optBoolean("hdr", false)) ColorMode.HLG else ColorMode.BT709,
+                range = ColorRange.fromWire(o.optString("range")) ?: ColorRange.LIMITED,
                 zoom = o.optDouble("zoom", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.1f, 100f) ?: 1f,
                 physicalCameraId = o.optString("physicalCameraId", "")
                     .takeIf { it.isNotEmpty() && it != "null" && CAMERA_ID.matches(it) },

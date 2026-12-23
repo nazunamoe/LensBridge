@@ -87,7 +87,8 @@ struct Settings {
 	int bitrate_kbps = 30000;
 	std::string stabilization = "preview";
 	bool ois_with_eis = true;
-	bool hdr = false;
+	std::string color = "bt709"; // bt709 | hlg | pq
+	std::string range = "limited"; // limited | full
 	bool hw_decode = true;
 	bool phone_mic = true;
 
@@ -103,7 +104,7 @@ struct Settings {
 		return adb_path == o.adb_path && serial == o.serial && port == o.port &&
 		       width == o.width && height == o.height && fps == o.fps &&
 		       codec == o.codec && bitrate_kbps == o.bitrate_kbps && stabilization == o.stabilization &&
-		       ois_with_eis == o.ois_with_eis && hdr == o.hdr && hw_decode == o.hw_decode &&
+		       ois_with_eis == o.ois_with_eis && color == o.color && range == o.range && hw_decode == o.hw_decode &&
 		       phone_mic == o.phone_mic;
 	}
 };
@@ -188,9 +189,21 @@ public:
 		s.bitrate_kbps = int(obs_data_get_int(data, "bitrate"));
 		s.stabilization = obs_data_get_string(data, "stabilization");
 		s.ois_with_eis = obs_data_get_bool(data, "ois_with_eis");
-		s.hdr = obs_data_get_bool(data, "hdr");
+		s.color = obs_data_get_string(data, "color");
+		if (s.color != "hlg" && s.color != "pq")
+			s.color = "bt709";
+		s.range = std::string(obs_data_get_string(data, "range")) == "full" ? "full" : "limited";
+		if (s.color != "bt709") {
+			s.codec = "hevc"; // HDR(10비트)은 HEVC에서만 된다
+			s.range = "limited";
+		}
+		// 받은 영상의 색 범위를 어떻게 읽을지: 폰에 보내지 않고 바로 적용한다
+		const std::string read_range = obs_data_get_string(data, "read_range");
+		read_range_ = read_range == "limited" ? 1 : read_range == "full" ? 2 : 0;
 		s.hw_decode = obs_data_get_bool(data, "hw_decode");
 		s.phone_mic = obs_data_get_bool(data, "phone_mic");
+		// 소리 미세 조정은 연결과 상관없이 바로 적용한다 (same_stream 비교에 넣지 않음)
+		av_offset_ms_ = int(obs_data_get_int(data, "av_offset"));
 		Settings old;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -199,7 +212,7 @@ public:
 		}
 		const bool lens_changed = s.camera_id != old.camera_id || s.physical_id != old.physical_id;
 		if (!s.same_stream(old) && s.same_connection(old) && streaming_ && live_reconfig_) {
-			// 해상도·FPS·비트레이트·안정화·HDR: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
+			// 해상도·FPS·비트레이트·안정화·색: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
 			ObsData cmd(obs_data_create());
 			obs_data_set_string(cmd.d, "type", "reconfigure");
 			obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
@@ -212,7 +225,9 @@ public:
 			obs_data_set_int(cmd.d, "bitrateKbps", s.bitrate_kbps);
 			obs_data_set_string(cmd.d, "stabilization", s.stabilization.c_str());
 			obs_data_set_bool(cmd.d, "oisWithEis", s.ois_with_eis);
-			obs_data_set_bool(cmd.d, "hdr", s.hdr);
+			obs_data_set_bool(cmd.d, "hdr", s.color != "bt709"); // color를 모르는 예전 앱용
+			obs_data_set_string(cmd.d, "color", s.color.c_str());
+			obs_data_set_string(cmd.d, "range", s.range.c_str());
 			switch_until_ms_ = now_ms() + kSwitchStallMs;
 			if (send_control(obs_data_get_json(cmd.d))) {
 				LB_LOG(LOG_INFO, "설정 바로 적용 (재연결 없음): %dx%d@%d, %d kbps, 안정화 %s", s.width, s.height,
@@ -331,6 +346,8 @@ private:
 	}
 	/** 폰 PTS(µs) → OBS 시계(ns). 영상이 기준점을 정하고, 소리는 같은 기준점을 쓴다. */
 	int64_t video_timestamp(int64_t pts_us);
+	/** 소리 패킷 첫 샘플이 재생돼야 할 OBS 시각. 아직 기준이 없으면 false (그 소리는 버린다). */
+	bool audio_target_ns(int64_t pts_us, int64_t &out);
 	void note_latency(int64_t pts_us);
 	std::string latency_text();
 	bool send_control(const std::string &json);
@@ -351,6 +368,10 @@ private:
 	std::vector<AdbDevice> devices_cache_;
 	std::atomic<bool> streaming_{false};
 	std::atomic<bool> live_lens_{false};
+	std::atomic<bool> pc_latency_{false}; // 폰 앱이 latency 메시지를 화면에 보여 줌 (capabilities.pcLatency)
+	std::atomic<int> read_range_{0};      // 색 범위 읽기: 0 영상 표시대로, 1 Limited, 2 Full
+	int color_key_ = -1;                  // 마지막으로 로그에 남긴 색 (영상 스레드 전용)
+	std::string color_text_;              // 지금 받는 색 (mutex_)
 	std::atomic<bool> live_reconfig_{false}; // 폰 앱이 reconfigure를 지원 (capabilities.liveReconfig)
 	// 다시 연결할 때 건너뛸 확인 (worker 스레드만 쓴다)
 	std::string adb_checked_path_;
@@ -377,6 +398,14 @@ private:
 	std::thread audio_thread_;
 	std::atomic<int> audio_rate_{48000};
 	std::atomic<int> audio_channels_{1};
+	// 소리 맞춤: 소리 지연 = 영상 지연(이동 평균) − 노출 시간/2 + 미세 조정
+	std::atomic<bool> clock_ready_{false};
+	std::atomic<int64_t> clock_offset_us_{0};  // 폰 시각 − PC 시각
+	std::atomic<bool> video_lat_valid_{false};
+	std::atomic<int64_t> video_lat_ema_us_{0};
+	std::atomic<int64_t> exposure_ns_{0};
+	std::atomic<int> av_offset_ms_{0};
+	std::atomic<int64_t> audio_delay_ms_{INT64_MIN}; // 표시용 (INT64_MIN = 아직 없음)
 
 	// 지연 측정: ping/pong으로 폰 시계를 맞추고, 프레임마다 (OBS에 넘긴 시각 − 센서가 찍은 시각)
 	std::mutex latency_mutex_;
@@ -439,6 +468,9 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		std::lock_guard<std::mutex> lock(latency_mutex_);
 		clock_.reset(); // 폰 앱이 다시 시작됐을 수도 있다 (시계 기준이 같아도 표본은 새로)
 		latency_.reset();
+		clock_ready_ = false;
+		video_lat_valid_ = false;
+		audio_delay_ms_ = INT64_MIN;
 		latency_invalid_ = 0;
 		latency_log_ms_ = now_ms();
 	}
@@ -517,7 +549,9 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		obs_data_set_int(start.d, "bitrateKbps", s.bitrate_kbps);
 		obs_data_set_string(start.d, "stabilization", s.stabilization.c_str());
 		obs_data_set_bool(start.d, "oisWithEis", s.ois_with_eis);
-		obs_data_set_bool(start.d, "hdr", s.hdr);
+		obs_data_set_bool(start.d, "hdr", s.color != "bt709"); // color를 모르는 예전 앱용
+		obs_data_set_string(start.d, "color", s.color.c_str());
+		obs_data_set_string(start.d, "range", s.range.c_str());
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
 		send_control(obs_data_get_json(start.d));
 
@@ -710,6 +744,7 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 
 				live_lens_ = obs_data_get_bool(msg.d, "liveLens");
 				live_reconfig_ = obs_data_get_bool(msg.d, "liveReconfig");
+				pc_latency_ = obs_data_get_bool(msg.d, "pcLatency");
 				bool refresh;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
@@ -781,7 +816,8 @@ void LensBridgeSource::control_main(uint64_t gen)
 
 void LensBridgeSource::control_loop(uint64_t gen)
 {
-	auto last_ping = std::chrono::steady_clock::now();
+	// 시작하자마자 한 번 보내 시계를 빨리 맞춘다 (소리 맞춤·지연 표시가 그만큼 빨리 시작된다)
+	auto last_ping = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 	std::string line;
 	while (!stopping_ && generation_.load() == gen) {
 		const int r = control_reader_->next(line);
@@ -861,8 +897,25 @@ void LensBridgeSource::handle_control(const std::string &line)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			lens = lens_;
+			if (!color_text_.empty())
+				lens += (lens.empty() ? "" : " · ") + color_text_;
 		}
-		const std::string latency = latency_text();
+		std::string latency = latency_text();
+		if (pc_latency_ && !latency.empty()) {
+			int64_t ms;
+			{
+				std::lock_guard<std::mutex> lock(latency_mutex_);
+				ms = latency_.avg_us() / 1000;
+			}
+			send_control("{\"type\":\"latency\",\"ms\":" + std::to_string(ms) + "}");
+		}
+		const int64_t audio_ms = audio_delay_ms_.load();
+		if (audio_ms != INT64_MIN) {
+			char a[64];
+			snprintf(a, sizeof(a), "%s%s %+lld ms", latency.empty() ? "" : " · ", T("Status.AudioDelay"),
+				 (long long)audio_ms);
+			latency += a;
+		}
 		char buf[400];
 		snprintf(buf, sizeof(buf), "%s · %s %lld · %s %lld%% · %lld kbps%s%s%s%s%s%s", T("Status.Streaming"),
 			 T("Status.Thermal"), obs_data_get_int(msg.d, "thermal"), T("Status.Battery"),
@@ -885,6 +938,15 @@ void LensBridgeSource::handle_control(const std::string &line)
 		if (obs_data_has_user_value(msg.d, "deviceUs")) {
 			std::lock_guard<std::mutex> lock(latency_mutex_);
 			clock_.add(sent_us, obs_data_get_int(msg.d, "deviceUs"), now_us);
+			if (clock_.ready()) {
+				clock_offset_us_ = clock_.offset_us();
+				clock_ready_ = true;
+			}
+		}
+		if (obs_data_has_user_value(msg.d, "exposureNs")) {
+			const int64_t exp = obs_data_get_int(msg.d, "exposureNs");
+			if (exp >= 0 && exp < 1'000'000'000LL)
+				exposure_ns_ = exp;
 		}
 		if (now_us - sent_us > 50000)
 			LB_LOG(LOG_DEBUG, "control 왕복 %lld ms", (long long)((now_us - sent_us) / 1000));
@@ -963,12 +1025,34 @@ void LensBridgeSource::output_frame(const AVFrame *frame, int64_t pts_us)
 	out.height = uint32_t(frame->height);
 	out.format = format;
 
-	const bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+	// 색은 요청한 값이 아니라 영상에 표시된 값(SPS의 VUI)을 따른다. 폰이 다른 색으로 보낼 수도 있다.
+	bool full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+	const int read_range = read_range_.load();
+	if (read_range)
+		full = read_range == 2; // 표시가 실제와 다른 폰: 사용자가 정한 대로 읽는다
 	const video_range_type range = full ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
 	video_colorspace cs = VIDEO_CS_709;
+	const char *cs_name = "BT.709";
 	if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
 		cs = VIDEO_CS_2100_HLG;
 		out.trc = VIDEO_TRC_HLG;
+		cs_name = "BT.2020 HLG";
+	} else if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+		cs = VIDEO_CS_2100_PQ;
+		out.trc = VIDEO_TRC_PQ;
+		out.max_luminance = 1000; // 폰은 최대 밝기를 알려 주지 않는다. HDR10 영상의 일반적인 값
+		cs_name = "BT.2020 PQ";
+	} else if (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG) {
+		cs = VIDEO_CS_601;
+		cs_name = "BT.601";
+	}
+	const int color_key = int(cs) * 8 + (full ? 1 : 0) + read_range * 2;
+	if (color_key != color_key_) {
+		color_key_ = color_key;
+		const std::string text = std::string(cs_name) + (full ? " Full" : " Limited");
+		LB_LOG(LOG_INFO, "받는 색: %s%s", text.c_str(), read_range ? " (범위는 OBS 설정으로 고정)" : "");
+		std::lock_guard<std::mutex> lock(mutex_);
+		color_text_ = text;
 	}
 	video_format_get_parameters_for_format(cs, range, format, out.color_matrix, out.color_range_min,
 					       out.color_range_max);
@@ -1014,6 +1098,13 @@ void LensBridgeSource::note_latency(int64_t pts_us)
 		return;
 	}
 	latency_.add(lat);
+	// 소리 맞춤용 이동 평균 (약 20프레임 ≈ 0.7초에 걸쳐 따라간다: 모드 전환 뒤 1~2초 안에 소리가 맞춰진다)
+	if (!video_lat_valid_) {
+		video_lat_ema_us_ = lat;
+		video_lat_valid_ = true;
+	} else {
+		video_lat_ema_us_ = video_lat_ema_us_ + (lat - video_lat_ema_us_) / 20;
+	}
 	if (now_us / 1000 - latency_log_ms_ >= 30000) {
 		latency_log_ms_ = now_us / 1000;
 		LB_LOG(LOG_INFO, "지연 평균 %lld ms (최소 %lld, 최대 %lld) · 시계 맞춤 왕복 %lld ms",
@@ -1039,11 +1130,38 @@ std::string LensBridgeSource::latency_text()
  * 영상은 버퍼 없이 도착 즉시 보여 주므로, 같은 기준점을 쓰면 소리 타임스탬프가 영상 지연만큼 뒤로 잡혀
  * OBS가 그만큼 소리를 늦게 내보낸다 → 입 모양과 소리가 맞는다.
  */
+bool LensBridgeSource::audio_target_ns(int64_t pts_us, int64_t &out)
+{
+	const int64_t manual_ns = int64_t(av_offset_ms_.load()) * 1'000'000;
+	if (clock_ready_ && video_lat_valid_) {
+		// 센서→OBS 영상 지연만큼 소리를 늦춘다. 영상 프레임이 보여 주는 순간은 노출의 가운데이므로 그 절반만큼은 덜 늦춘다.
+		const int64_t delay_ns = video_lat_ema_us_.load() * 1000 - exposure_ns_.load() / 2 + manual_ns;
+		out = (pts_us - clock_offset_us_.load()) * 1000 + delay_ns;
+		audio_delay_ms_ = delay_ns / 1'000'000;
+		return true;
+	}
+	// 시계를 아직 못 맞췄거나 이 카메라의 타임스탬프 기준이 달라 지연을 못 잴 때: 영상이 정한 기준점을 쓴다
+	if (ts_anchored_) {
+		out = pts_us * 1000 + ts_offset_ns_.load() + manual_ns;
+		return true;
+	}
+	return false;
+}
+
+/**
+ * 폰 마이크: 12바이트 헤더 + PCM s16le. PTS는 영상과 같은 시계.
+ * 각 패킷이 재생될 시각을 audio_target_ns 로 정하고, AudioAligner가 무음 삽입/샘플 버리기로 실제 위치를 맞춘다.
+ * 패킷을 하나씩 늦게 내보내는 이유: 이어 붙인 자리 앞 패킷 끝을 줄여(페이드 아웃) 딸깍 소리를 없애려고.
+ */
 void LensBridgeSource::audio_main(uint64_t gen)
 {
 	try {
-		std::vector<uint8_t> payload;
+		AudioAligner aligner;
+		std::vector<uint8_t> payload, pending, silence;
+		uint64_t pending_ts = 0;
+		uint32_t pending_frames = 0;
 		uint8_t header[kHeaderSize];
+
 		auto recv_exact = [&](uint8_t *p, size_t len) {
 			while (len > 0) {
 				const int n = audio_.recv_some(p, len);
@@ -1059,6 +1177,30 @@ void LensBridgeSource::audio_main(uint64_t gen)
 			}
 			return true;
 		};
+		auto emit = [&](const uint8_t *data, uint32_t frames, uint64_t ts, int channels, int rate) {
+			if (!frames)
+				return;
+			obs_source_audio a = {};
+			a.data[0] = data;
+			a.frames = frames;
+			a.speakers = channels == 2 ? SPEAKERS_STEREO : SPEAKERS_MONO;
+			a.format = AUDIO_FORMAT_16BIT;
+			a.samples_per_sec = uint32_t(rate);
+			a.timestamp = ts;
+			obs_source_output_audio(source_, &a);
+		};
+		// s16 인터리브 샘플에 선형 페이드 (2 ms)
+		auto fade = [](uint8_t *data, uint32_t frames, int channels, int rate, bool in) {
+			const uint32_t n = std::min<uint32_t>(frames, uint32_t(rate / 500));
+			auto *pcm = reinterpret_cast<int16_t *>(data);
+			for (uint32_t i = 0; i < n; i++) {
+				const uint32_t f = in ? i : frames - n + i;
+				const float g = in ? float(i) / float(n) : float(n - 1 - i) / float(n);
+				for (int c = 0; c < channels; c++)
+					pcm[f * channels + c] = int16_t(float(pcm[f * channels + c]) * g);
+			}
+		};
+
 		while (!stopping_ && generation_.load() == gen) {
 			PacketHeader h;
 			if (!recv_exact(header, kHeaderSize) || !parse_header(header, h) || h.size > (1u << 20))
@@ -1066,21 +1208,54 @@ void LensBridgeSource::audio_main(uint64_t gen)
 			payload.resize(h.size);
 			if (h.size && !recv_exact(payload.data(), h.size))
 				break;
-			if (!ts_anchored_)
+
+			int64_t desired = 0;
+			if (!audio_target_ns(h.pts_us, desired))
 				continue; // 영상이 기준점을 정하기 전 소리는 버린다
 			const int channels = audio_channels_.load();
-			obs_source_audio a = {};
-			a.data[0] = payload.data();
-			a.frames = uint32_t(h.size / (2 * channels));
-			a.speakers = channels == 2 ? SPEAKERS_STEREO : SPEAKERS_MONO;
-			a.format = AUDIO_FORMAT_16BIT;
-			a.samples_per_sec = uint32_t(audio_rate_.load());
-			a.timestamp = uint64_t(h.pts_us * 1000 + ts_offset_ns_.load());
-			obs_source_output_audio(source_, &a);
+			const int rate = audio_rate_.load();
+			const uint32_t bytes_per_frame = uint32_t(2 * channels);
+			const uint32_t frames = h.size / bytes_per_frame;
+			if (!frames)
+				continue;
+
+			const AudioAligner::Plan plan = aligner.next(desired, frames, uint32_t(rate));
+			if (plan.spliced() && !plan.reset && (plan.silence_frames || plan.drop_frames))
+				LB_LOG(LOG_INFO, "소리 위치 조정: %s %.1f ms (영상 지연 %lld ms, 노출 %.1f ms, 미세 조정 %d ms)",
+				       plan.silence_frames ? "늦춤" : "당김",
+				       double(plan.silence_frames ? plan.silence_frames : plan.drop_frames) * 1000.0 / rate,
+				       (long long)(video_lat_ema_us_.load() / 1000), double(exposure_ns_.load()) / 1e6,
+				       av_offset_ms_.load());
+
+			// 앞 패킷: 이어 붙이는 자리면 끝을 줄여서 내보낸다
+			if (pending_frames) {
+				if (plan.spliced())
+					fade(pending.data(), pending_frames, channels, rate, false);
+				emit(pending.data(), pending_frames, pending_ts, channels, rate);
+				pending_frames = 0;
+			}
+			uint64_t ts = plan.ts;
+			if (plan.silence_frames) {
+				silence.assign(size_t(plan.silence_frames) * bytes_per_frame, 0);
+				emit(silence.data(), plan.silence_frames, ts, channels, rate);
+				ts += uint64_t(plan.silence_frames) * 1'000'000'000ULL / uint64_t(rate);
+			}
+			const uint32_t keep = frames - std::min(frames, plan.drop_frames);
+			if (!keep)
+				continue;
+			pending.assign(payload.begin() + ptrdiff_t(size_t(frames - keep) * bytes_per_frame),
+				       payload.begin() + ptrdiff_t(size_t(frames) * bytes_per_frame));
+			if (plan.spliced() && !plan.reset)
+				fade(pending.data(), keep, channels, rate, true);
+			pending_ts = ts;
+			pending_frames = keep;
 		}
+		if (pending_frames)
+			emit(pending.data(), pending_frames, pending_ts, audio_channels_.load(), audio_rate_.load());
 	} catch (...) {
 		LB_LOG(LOG_WARNING, "폰 마이크 수신 오류");
 	}
+	audio_delay_ms_ = INT64_MIN;
 }
 
 // ------------------------------------------------------------------ 속성 창
@@ -1144,6 +1319,7 @@ obs_properties_t *LensBridgeSource::properties()
 	bool any_cam = false;
 	double zoom_min = 0.5, zoom_max = 10.0;
 	bool zoom_known = false;
+	bool colors_known = false, has_hlg = false, has_pq = false;
 	if (!caps.empty()) {
 		ObsData msg(obs_data_create_from_json(caps.c_str()));
 		obs_data_array_t *cams = msg.d ? obs_data_get_array(msg.d, "cameras") : nullptr;
@@ -1176,6 +1352,11 @@ obs_properties_t *LensBridgeSource::properties()
 			// 물리 렌즈는 "논리ID/물리ID" 로 보내 폰이 논리 카메라를 열고 렌즈를 지정하게 한다
 			const std::string value = parent.empty() ? id : parent + "/" + id;
 			found_camera |= value == selected;
+			if (value == selected && obs_data_has_user_value(c, "hlg")) {
+				colors_known = true;
+				has_hlg = obs_data_get_bool(c, "hlg");
+				has_pq = obs_data_get_bool(c, "pq");
+			}
 			if (value != "0")
 				obs_property_list_add_string(cam, label.c_str(), value.c_str());
 			any_cam = true;
@@ -1234,9 +1415,36 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_t *ois_eis = obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
 	obs_property_set_long_description(ois_eis, T("OisWithEis.Description"));
 
-	obs_properties_add_bool(props, "hdr", T("Hdr"));
+	obs_property_t *color = obs_properties_add_list(props, "color", T("Color"), OBS_COMBO_TYPE_LIST,
+							OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(color, T("Color.709"), "bt709");
+	obs_property_list_add_string(color, T("Color.Hlg"), "hlg");
+	obs_property_list_add_string(color, T("Color.Pq"), "pq");
+	if (colors_known) {
+		// 지금 고른 렌즈가 못 내는 색은 고를 수 없게 한다
+		obs_property_list_item_disable(color, 1, !has_hlg && s.color != "hlg");
+		obs_property_list_item_disable(color, 2, !has_pq && s.color != "pq");
+	}
+	obs_property_set_long_description(color, T("Color.Description"));
+
+	obs_property_t *range = obs_properties_add_list(props, "range", T("Range"), OBS_COMBO_TYPE_LIST,
+							OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(range, T("Range.Limited"), "limited");
+	obs_property_list_add_string(range, T("Range.Full"), "full");
+	obs_property_set_long_description(range, T("Range.Description"));
+
+	obs_property_t *read_range = obs_properties_add_list(props, "read_range", T("ReadRange"), OBS_COMBO_TYPE_LIST,
+							     OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(read_range, T("ReadRange.Auto"), "auto");
+	obs_property_list_add_string(read_range, "Limited", "limited");
+	obs_property_list_add_string(read_range, "Full", "full");
+	obs_property_set_long_description(read_range, T("ReadRange.Description"));
+
 	obs_property_t *mic = obs_properties_add_bool(props, "phone_mic", T("PhoneMic"));
 	obs_property_set_long_description(mic, T("PhoneMic.Description"));
+	obs_property_t *av = obs_properties_add_int_slider(props, "av_offset", T("AvOffset"), -300, 300, 5);
+	obs_property_int_set_suffix(av, " ms");
+	obs_property_set_long_description(av, T("AvOffset.Description"));
 	obs_property_t *hw = obs_properties_add_bool(props, "hw_decode", T("HwDecode"));
 	obs_property_set_long_description(hw, T("HwDecode.Description"));
 
@@ -1260,6 +1468,9 @@ static const char *lb_get_name(void *)
 
 static void *lb_create(obs_data_t *settings, obs_source_t *source)
 {
+	// 예전 버전의 "10비트 HLG" 체크 → 색 공간 목록으로 옮긴다
+	if (!obs_data_has_user_value(settings, "color") && obs_data_get_bool(settings, "hdr"))
+		obs_data_set_string(settings, "color", "hlg");
 	return new LensBridgeSource(settings, source);
 }
 
@@ -1291,9 +1502,12 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate", 30000);
 	obs_data_set_default_string(settings, "stabilization", "preview");
 	obs_data_set_default_bool(settings, "ois_with_eis", true);
-	obs_data_set_default_bool(settings, "hdr", false);
+	obs_data_set_default_string(settings, "color", "bt709");
+	obs_data_set_default_string(settings, "range", "limited");
+	obs_data_set_default_string(settings, "read_range", "auto");
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_bool(settings, "phone_mic", true);
+	obs_data_set_default_int(settings, "av_offset", 0);
 }
 
 void lensbridge_register_source()

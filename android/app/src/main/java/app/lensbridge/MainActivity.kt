@@ -63,6 +63,9 @@ class MainActivity : Activity() {
     private lateinit var lensInfo: TextView
     private lateinit var zoomBar: SeekBar
     private var blackout: View? = null
+    private lateinit var infoView: TextView
+    private var resumed = false
+    private val autoBlackout = Runnable { showBlackout() }
     private lateinit var aeAfButton: TextView
     private lateinit var focusRing: TextView
     private val hideRing = Runnable { if (!focusLocked) focusRing.visibility = View.GONE }
@@ -84,15 +87,22 @@ class MainActivity : Activity() {
                 }
                 statusView.setTextColor(if (state == "streaming") Color.rgb(97, 242, 167) else Color.WHITE)
                 toggleButton.text = if (state == "stopped") "시작" else "중지"
+                scheduleBlackout()
             }
         }
 
         scope.launch {
             StreamService.active.collectLatest { session ->
                 renderLens(StreamSession.LensState())
+                renderInfo()
                 if (session != null) {
-                    preview?.let { session.setPreview(it) } // 아직 Surface가 없으면 surfaceChanged에서 붙인다
-                    session.lens.collect { renderLens(it) }
+                    // 아직 Surface가 없으면 surfaceChanged에서 붙인다
+                    if (settings.preview) preview?.let { session.setPreview(it) }
+                    launch { session.stats.collect { renderInfo() } }
+                    session.lens.collect {
+                        renderLens(it)
+                        renderInfo()
+                    }
                 }
             }
         }
@@ -110,12 +120,12 @@ class MainActivity : Activity() {
         if (hasFocus) applySystemBars() // 대화상자를 닫거나 앱으로 돌아오면 다시 숨긴다
     }
 
-    private val prefs by lazy { getSharedPreferences("lensbridge", MODE_PRIVATE) }
+    private val settings by lazy { AppSettings(this) }
 
     /** 상태 바: 기본은 숨김 (설정에서 켤 수 있다). 숨겨도 위에서 쓸어내리면 잠깐 보인다. */
     @Suppress("DEPRECATION")
     private fun applySystemBars() {
-        val show = prefs.getBoolean(PREF_STATUS_BAR, false)
+        val show = settings.statusBar
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let { c ->
                 c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -128,23 +138,61 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showSettings() {
-        val labels = arrayOf("상태 바 표시")
-        val checked = booleanArrayOf(prefs.getBoolean(PREF_STATUS_BAR, false))
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("설정")
-            .setMultiChoiceItems(labels, checked) { _, which, on ->
-                when (which) {
-                    0 -> {
-                        prefs.edit().putBoolean(PREF_STATUS_BAR, on).apply()
-                        applySystemBars()
-                    }
-                }
-            }
-            .setPositiveButton("닫기", null)
-            .create()
-        dialog.window?.setGravity(Gravity.BOTTOM)
-        dialog.show()
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        applySettings()
+    }
+
+    override fun onPause() {
+        resumed = false
+        root.removeCallbacks(autoBlackout)
+        super.onPause()
+    }
+
+    /** 설정 화면에서 돌아왔을 때 바뀐 값을 반영한다. */
+    private fun applySettings() {
+        applySystemBars()
+        // 미리보기 켜고 끄기: Surface는 그대로 두고 세션에만 붙이거나 뗀다 (같은 값이면 세션이 무시한다)
+        StreamService.active.value?.setPreview(preview.takeIf { settings.preview })
+        renderLens(StreamService.active.value?.lens?.value ?: StreamSession.LensState())
+        renderInfo()
+        scheduleBlackout()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) scheduleBlackout()
+        return super.dispatchTouchEvent(event)
+    }
+
+    /** 송출 중 정한 시간 동안 만지지 않으면 화면을 가린다. 설정 화면이 떠 있는 동안에는 세지 않는다. */
+    private fun scheduleBlackout() {
+        root.removeCallbacks(autoBlackout)
+        val minutes = settings.blackoutMinutes
+        if (resumed && minutes > 0 && blackout == null && StreamService.state.value == "streaming")
+            root.postDelayed(autoBlackout, minutes * 60_000L)
+    }
+
+    private fun renderInfo() {
+        val session = StreamService.active.value
+        val state = session?.lens?.value
+        val cfg = state?.settings
+        val show = settings.infoOverlay && cfg != null
+        infoView.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val s = session.stats.value
+        infoView.text = listOfNotNull(
+            "${sizeName(cfg.height)}  %.0f fps  %.1f Mbps".format(s.fps, s.mbps),
+            "${if (cfg.isHevc) "HEVC" else "H.264"}  ${cfg.color.label}  ${cfg.range.label}",
+            listOfNotNull(s.totalMs?.let { "OBS까지 $it ms" }, s.phoneMs?.let { "폰 $it ms" })
+                .joinToString("  ").takeIf { it.isNotEmpty() }?.let { "지연  $it" },
+            "보정  " + listOfNotNull("OIS".takeIf { s.ois }, when (s.eis) {
+                "video" -> "비디오 EIS"; "preview" -> "프리뷰 EIS"; else -> null
+            }).joinToString(" + ").ifEmpty { "없음" } + "  렌즈 ${state.active.ifBlank { state.id }}",
+            listOfNotNull(s.tempC?.let { "%.1f°C".format(it) },
+                if (s.battery >= 0) "배터리 ${s.battery}%" + (if (s.charging) " 충전 중" else "") else null)
+                .joinToString("  ").takeIf { it.isNotEmpty() },
+        ).joinToString("\n")
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -233,7 +281,7 @@ class MainActivity : Activity() {
             else requestPermissions(requiredPermissions(), REQ_PERMS)
         }
         val dimButton = chip("화면 가리기") { showBlackout() }
-        val settingsButton = chip("설정") { showSettings() }
+        val settingsButton = chip("설정") { startActivity(Intent(this, SettingsActivity::class.java)) }
         aeAfButton = chip("AE/AF") { StreamService.active.value?.toggleAeAfLock() }
         aeAfButton.contentDescription = "초점과 노출 고정"
         resolution = chip("해상도") { showModes(false) }
@@ -245,7 +293,7 @@ class MainActivity : Activity() {
                 override fun surfaceCreated(h: SurfaceHolder) = Unit
                 override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, height: Int) {
                     preview = h.surface
-                    StreamService.active.value?.setPreview(preview)
+                    if (settings.preview) StreamService.active.value?.setPreview(preview)
                 }
                 override fun surfaceDestroyed(h: SurfaceHolder) {
                     // 이 화면의 Surface일 때만 뗀다. 다른 화면이 이미 붙인 미리보기를 끊지 않게.
@@ -261,7 +309,6 @@ class MainActivity : Activity() {
             textSize = 15f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.BLACK)
-            text = "이 렌즈는 폰 미리보기를 볼 수 없습니다 (기기 제한)\nOBS 송출은 계속됩니다"
             visibility = View.GONE
         }
         val stage = FrameLayout(this).apply {
@@ -353,6 +400,19 @@ class MainActivity : Activity() {
             addView(zoomBar, LinearLayout.LayoutParams(-1, dp(44)))
             addView(actions)
         }
+        infoView = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum" // 숫자 폭을 같게 해서 값이 바뀔 때 흔들리지 않게
+            setTextColor(Color.WHITE)
+            setLineSpacing(0f, 1.15f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(0x99000000.toInt())
+            }
+            visibility = View.GONE
+        }
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             setOnApplyWindowInsetsListener { v, insets ->
@@ -379,13 +439,18 @@ class MainActivity : Activity() {
             addView(stage, FrameLayout.LayoutParams(-1, -1))
             addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            addView(infoView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { marginStart = dp(12) })
+            // 위쪽 버튼 줄 바로 아래에 둔다 (가로·세로에 따라 줄 높이가 달라진다)
+            top.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> infoView.translationY = (v.height + dp(4)).toFloat() }
         }
         setContentView(root)
     }
 
     private fun renderLens(state: StreamSession.LensState) {
         val cfg = state.settings
-        previewOffCover.visibility = if (state.previewOff) View.VISIBLE else View.GONE
+        previewOffCover.visibility = if (state.previewOff || !settings.preview) View.VISIBLE else View.GONE
+        previewOffCover.text = if (!settings.preview) "미리보기를 꺼 두었습니다\n설정 → 화면에서 켤 수 있습니다"
+        else "이 렌즈는 폰 미리보기를 볼 수 없습니다 (기기 제한)\nOBS 송출은 계속됩니다"
         for (button in listOf(resolution, rate, quality, lensButton, aeAfButton)) {
             button.isEnabled = state.ready
             button.alpha = if (state.ready) 1f else 0.6f
@@ -590,6 +655,7 @@ class MainActivity : Activity() {
     private fun hideBlackout() {
         blackout?.let { root.removeView(it) }
         blackout = null
+        scheduleBlackout()
         window.attributes = window.attributes.apply {
             screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         }
@@ -635,6 +701,5 @@ class MainActivity : Activity() {
         private const val REQ_MIC = 2
         private const val PREF_ASKED_MIC = "askedMicrophone"
         private const val ZOOM_STEP = 0.1f // 줌 슬라이더 한 칸
-        private const val PREF_STATUS_BAR = "showStatusBar"
     }
 }
