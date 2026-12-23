@@ -32,6 +32,8 @@ jobs:
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          # 직접 실행할 때 v를 빼고 0.2.0 처럼 적어도 받는다
+          if [[ "$TAG" =~ ^[0-9] ]]; then TAG="v$TAG"; fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::태그 형식이 vX.Y.Z 또는 vX.Y.Z-이름 이 아님: $TAG"
             exit 1
