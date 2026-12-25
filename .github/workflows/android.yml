@@ -43,9 +43,25 @@ jobs:
         run: gradle assembleDebug --no-daemon --stacktrace
 
       # 설정 화면을 실제로 띄워 눌러 보고 스크린샷을 남긴다 (Robolectric)
+      # Robolectric은 안드로이드 이미지를 테스트 중에 직접 내려받는데 Maven Central이 가끔 거절한다
+      # → 받은 것은 캐시에 두고, 내려받기 때문에 실패했을 때만 미러로 다시 시도한다 (테스트 실패는 그대로 실패)
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
       - name: 화면 테스트
         working-directory: android
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          for repo in "" https://maven-central.storage-download.googleapis.com/maven2 https://repo.maven.apache.org/maven2; do
+            [ -n "$repo" ] && export JAVA_TOOL_OPTIONS="-Drobolectric.dependency.repo.url=$repo -Drobolectric.dependency.repo.id=mirror"
+            gradle testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test.log && exit 0
+            grep -q MavenArtifactFetcher test.log || exit 1
+            echo "::warning::Robolectric 이미지 내려받기 실패, 다른 저장소로 다시 시도"
+            sleep 10
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v7
         if: always()
