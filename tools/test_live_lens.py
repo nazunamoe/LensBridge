@@ -14,6 +14,15 @@ class LiveLensTest(unittest.TestCase):
                 self.assertEqual(conn.recv()["type"], "started")
                 self.assertEqual(conn.recv()["type"], "stabilization")
                 self.assertEqual(conn.recv()["type"], "lens")
+                self.assertEqual(conn.recv()["type"], "controls")  # 화면 조정의 지금 값
+
+                # 바꿀 항목만 보내면 나머지는 그대로, 전체 값이 돌아온다
+                conn.send({"type": "setControls", "wb": "lock"})
+                controls = conn.recv()
+                self.assertEqual((controls["type"], controls["wb"], controls["manual"]), ("controls", "lock", False))
+                conn.send({"type": "setControls", "manual": True})
+                controls = conn.recv()
+                self.assertEqual((controls["wb"], controls["manual"], controls["shutter"]), ("lock", True, 120))
 
                 def frame():
                     while True:
