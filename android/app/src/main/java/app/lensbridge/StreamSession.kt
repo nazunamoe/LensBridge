@@ -42,6 +42,12 @@ class StreamSession(
     )
     val lens = MutableStateFlow(LensState())
 
+    /** 화면 조정 값과 지금 카메라가 할 수 있는 것. 송출 중이 아니면 support가 null이다. */
+    data class ControlState(
+        val controls: ImageControls = ImageControls(), val support: ControlSupport? = null, val fps: Int = 30,
+    )
+    val controlState = MutableStateFlow(ControlState())
+
     /** 폰 화면 정보 표시용. 송출 중 1초마다 갱신한다. */
     data class Stats(
         val fps: Float = 0f, val mbps: Float = 0f,
@@ -100,6 +106,8 @@ class StreamSession(
     // 초점·노출: 카메라를 다시 열어도(렌즈 전환 등) 이어 간다. 송출을 새로 시작하면 자동으로.
     private var focusPoint: PointF? = null
     private var aeAfLocked = false
+    // 화면 조정: 카메라를 다시 열어도 이어 간다. 송출을 새로 시작하면 PC가 보낸 값으로 (플래시는 항상 꺼짐).
+    private var controls = ImageControls()
     // 지금 연 카메라 방향 (폰 화면 터치 위치를 출력 영상 좌표로 바꿀 때)
     private var sensorOrientation = 90
     private var frontFacing = false
@@ -265,7 +273,10 @@ class StreamSession(
     private fun handle(msg: JSONObject) {
         when (msg.optString("type")) {
             "hello" -> send(CapabilityProbe(context).probe())
-            "start" -> startStream(StreamConfig.fromJson(msg))
+            "start" -> {
+                controls = ImageControls().patched(msg.optJSONObject("controls") ?: JSONObject()).copy(torch = false)
+                startStream(StreamConfig.fromJson(msg))
+            }
             "stop" -> {
                 stopStream()
                 send(JSONObject().put("type", "stopped"))
@@ -294,6 +305,7 @@ class StreamSession(
                 val cfg = StreamConfig.fromJson(msg)
                 changeLens(cfg.cameraId, cfg.physicalCameraId, cfg.zoom)
             }
+            "setControls" -> changeControls { it.patched(msg) }
             "setBitrate" -> changeBitrate(msg.optInt("bitrateKbps", 0))
             "latency" -> stats.value = stats.value.copy(totalMs = msg.optInt("ms", -1).takeIf { it in 0..5000 })
             "ping" -> send(
@@ -505,6 +517,34 @@ class StreamSession(
         handler.post { if (lens.value.ready) changeFocus(null, false) }
     }
 
+    // ---------------------------------------------------------------- 화면 조정
+
+    /** 폰 화면에서 화이트밸런스·밝기·수동 노출·플래시를 바꾼다. */
+    fun adjust(change: (ImageControls) -> ImageControls) {
+        handler.post { changeControls(change) }
+    }
+
+    private fun changeControls(change: (ImageControls) -> ImageControls) {
+        val cfg = current ?: return
+        val support = controlState.value.support ?: return
+        val old = controls
+        var next = change(old)
+        if (next.torch && !support.flash) onCameraNotice("이 렌즈에서는 플래시를 켤 수 없습니다")
+        if (next.manual && !support.manual) onCameraNotice("이 렌즈는 수동 노출을 지원하지 않습니다")
+        // 수동으로 바꾸기만 했으면(값은 안 정함) 지금 밝기에서 이어지게 한다
+        if (next.manual && !old.manual && next.iso == old.iso && next.shutter == old.shutter)
+            camera?.autoExposure?.let { (iso, ns) -> next = next.seeded(iso, ns, support, cfg.fps) }
+        next = next.coerced(support, cfg.fps)
+        if (next.copy(ev = 0f, iso = 0, shutter = 0) != old.copy(ev = 0f, iso = 0, shutter = 0))
+            DiagLog.i(TAG, "화면 조정: ${next.toJson()}")
+        controls = next
+        controlState.value = controlState.value.copy(controls = next)
+        camera?.setControls(next)
+        sendControls() // 요청한 값을 못 써서 바꿨을 수도 있으니 항상 알린다
+    }
+
+    private fun sendControls() = send(controls.toJson().put("type", "controls"))
+
     private fun viewToFrame(u: Float, v: Float, displayRotation: Int): PointF {
         // 미리보기는 센서 영상을 r도(시계 방향) 돌려 보여 준다. 전면 카메라는 좌우도 뒤집혀 있다.
         val uu = if (frontFacing) 1f - u else u
@@ -629,9 +669,13 @@ class StreamSession(
                 previewOff = noPreview, focusPoint = focusPoint, aeAfLocked = aeAfLocked)
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             frontFacing = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            val support = ControlSupport.of(chars)
+            controls = controls.coerced(support, config.fps)
+            controlState.value = ControlState(controls, support, config.fps)
             val reuse = !reopen && old != null && old.canSwitchWithin(target)
             val cam = if (reuse) {
-                old!!.switchLens(config, target, view)
+                old!!.restoreControls(controls)
+                old.switchLens(config, target, view)
                 old
             } else {
                 old?.release()
@@ -641,6 +685,7 @@ class StreamSession(
                     camEvents.owner = it
                     camera = it
                     it.restoreFocus(focusPoint, aeAfLocked)
+                    it.restoreControls(controls)
                     it.setAntiFlicker(settings.antiFlicker)
                     it.open(config, target, enc.inputSurface, stab)
                 }
@@ -750,6 +795,7 @@ class StreamSession(
         pending = null
         recovering = false
         lens.value = LensState()
+        controlState.value = ControlState()
         statsAtMs = 0L
         stats.value = stats.value.copy(fps = 0f, mbps = 0f, phoneMs = null, totalMs = null)
         val cam = camera
@@ -841,6 +887,7 @@ class StreamSession(
         pending?.let { applied ->
             applied.put("physicalCameraId", fixed ?: JSONObject.NULL).put("zoom", state.zoom.toDouble())
             send(JSONObject().put("type", "started").put("applied", applied))
+            sendControls()
             pending = null
             lastPacketMs = SystemClock.elapsedRealtime()
             encoder?.requestKeyframe()
@@ -892,6 +939,10 @@ class StreamSession(
 
     private fun updateStatus(thermalStatus: Int, batteryPercent: Int, charging: Boolean) {
         if (current != null && userBitrateKbps > 0) updateThermal(thermalStatus)
+        if (controls.torch && thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+            changeControls { it.copy(torch = false) }
+            onCameraNotice("폰이 너무 뜨거워 플래시를 껐습니다")
+        }
         send(
             JSONObject()
                 .put("type", "status")

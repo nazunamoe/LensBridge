@@ -40,6 +40,13 @@ object Diagnostics {
             if (c.has("zoomMax")) rows += "줌 범위" to "%.1f× ~ %.1f×".format(c.optDouble("zoomMin"), c.optDouble("zoomMax"))
             val flicker = c.optJSONArray("antiFlicker").strings()
             if (flicker.isNotEmpty()) rows += "깜빡임 방지" to flicker.joinToString(", ")
+            if (physical.isEmpty()) {
+                rows += "화이트밸런스" to c.optJSONArray("whiteBalance").strings()
+                    .mapNotNull { WhiteBalance.fromWire(it)?.label }.joinToString(", ")
+                rows += "밝기 조절" to if (c.has("evMin")) "%+.1f ~ %+.1f EV".format(c.optDouble("evMin"), c.optDouble("evMax")) else "없음"
+                rows += "수동 노출" to if (c.optBoolean("manualExposure")) "ISO ${c.optInt("isoMin")} ~ ${c.optInt("isoMax")}" else "없음"
+                rows += "플래시" to yes(c.optBoolean("flash"))
+            }
             out += CapabilitySection(cameraTitle(c, physical), rows)
         }
         val encoders = caps.optJSONArray("encoders").objects().filter { it.optBoolean("hardware") }

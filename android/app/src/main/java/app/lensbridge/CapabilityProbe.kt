@@ -45,6 +45,7 @@ class CapabilityProbe(private val context: Context) {
             .put("liveLens", true)
             .put("liveReconfig", true) // 해상도·FPS 등을 재연결 없이 바꿀 수 있음
             .put("colorModes", true) // start/reconfigure의 color·range를 이해함
+            .put("imageControls", true) // setControls(화이트밸런스·밝기·수동 노출·플래시)를 이해함
             .put("pcLatency", true) // PC가 잰 지연(latency 메시지)을 폰 화면에 보여 줌
             .put("device", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
@@ -124,6 +125,8 @@ class CapabilityProbe(private val context: Context) {
         o.put("pq", ColorMode.PQ in colors)
         val flicker = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
         o.put("antiFlicker", JSONArray(AntiFlicker.entries.filter { it.cameraMode in flicker }.map { it.label }))
+
+        ControlSupport.of(c).putTo(o)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let {

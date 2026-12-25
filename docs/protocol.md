@@ -54,7 +54,8 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"hello","version":1,"client":"obs-plugin/0.1"}
 {"type":"start","cameraId":"0","width":1920,"height":1080,"fps":60,
  "codec":"hevc","bitrateKbps":30000,"stabilization":"preview","hdr":false,
- "color":"bt709","range":"limited","zoom":1.0,"physicalCameraId":null}
+ "color":"bt709","range":"limited","zoom":1.0,"physicalCameraId":null,
+ "controls":{"wb":"auto","ev":0.0,"manual":false,"iso":400,"shutter":60}}
 {"type":"stop"}
 {"type":"requestKeyframe"}
 {"type":"setBitrate","bitrateKbps":20000}
@@ -68,6 +69,9 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"setAeAfLock","toggle":true}
 {"type":"resetFocus"}
 {"type":"latency","ms":62}
+{"type":"setControls","wb":"lock"}
+{"type":"setControls","manual":true,"iso":400,"shutter":60}
+{"type":"setControls","torch":true}
 ```
 
 `stabilization`: `off` | `ois` | `preview` | `video`
@@ -108,6 +112,7 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"logs","epoch":1734650000000,"lines":[{"seq":43,"line":"LB.Session: 송출 시작 요청 ..."}]}
 {"type":"log","epoch":1734650000000,"seq":44,"line":"LB.Camera: 카메라 0 열림 (210ms)"}
 {"type":"focus","locked":true,"x":0.5,"y":0.4}
+{"type":"controls","wb":"auto","ev":0.0,"manual":false,"iso":400,"shutter":60,"torch":false}
 ```
 
 초점·노출: `setFocus` 의 x·y는 출력 영상 기준 0~1. 그 지점에 초점을 한 번 맞춘 뒤 그 지점 기준 연속 AF·노출을 이어 가고,
@@ -117,6 +122,17 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 
 렌즈·줌은 PC와 폰 양쪽에서 바꿀 수 있고 마지막에 바꾼 쪽이 이긴다. PC는 `lens` 로 받은 값을 기억해 두었다가
 `reconfigure` 와 다시 연결할 때의 `start` 에 그대로 넣는다 (OBS에서 렌즈·줌을 직접 바꿨을 때만 OBS 값을 보낸다).
+
+화면 조정 (`capabilities.imageControls` 가 true일 때):
+- `wb`: `auto` | `lock`(자동으로 맞춘 지금 색을 붙잡음, AWB_LOCK) | `incandescent` | `fluorescent` | `daylight` | `cloudy`.
+- `ev`: 노출 보정(EV). 카메라의 가장 가까운 단계로 적용한다. 수동 노출 중에는 쓰지 않는다.
+- `manual`: 수동 노출(AE_MODE_OFF). `iso`, `shutter`(1/n초의 n). 한 프레임보다 긴 셔터는 쓰지 않는다.
+  `manual` 만 켜고 `iso`·`shutter` 를 안 보내면 폰이 자동 노출이 쓰던 값에 맞춰 정한다.
+- `torch`: 플래시를 계속 켠다. `start` 에서는 무시하고 항상 꺼진 채 시작한다. 발열 단계가 SEVERE 이상이면 폰이 끈다.
+- `setControls` 에는 바꿀 항목만 넣는다. 폰은 받을 때마다, 폰에서 바꿀 때마다, 카메라를 새로 열 때마다 `controls` 로
+  실제 값을 알린다. 렌즈·줌처럼 마지막에 바꾼 쪽이 이긴다. `reconfigure` 는 이 값을 건드리지 않는다.
+- 카메라별 지원 범위: `capabilities.cameras[]` 의 `wbModes`(쉼표로 이은 문자열), `evMin`·`evMax`·`evStep`,
+  `manualExposure`, `isoMin`·`isoMax`, `flash`. 물리 렌즈를 고정해도 논리 카메라의 값을 본다.
 
 재구성: `capabilities.liveReconfig` 가 true면 PC는 해상도·FPS·비트레이트·안정화·HDR이 바뀔 때 다시 연결하지 않고
 `reconfigure` 를 보낸다. 폰은 비트레이트만 바뀌었으면 바로 적용하고, 나머지는 연결을 유지한 채 인코더·카메라만 새로 만든다

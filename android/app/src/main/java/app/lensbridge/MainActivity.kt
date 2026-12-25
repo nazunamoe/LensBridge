@@ -67,6 +67,8 @@ class MainActivity : Activity() {
     private var resumed = false
     private val autoBlackout = Runnable { showBlackout() }
     private lateinit var aeAfButton: TextView
+    private lateinit var adjustButton: TextView
+    private lateinit var controlsPanel: ControlsPanel
     private lateinit var focusRing: TextView
     private val hideRing = Runnable { if (!focusLocked) focusRing.visibility = View.GONE }
     private var focusLocked = false
@@ -94,11 +96,13 @@ class MainActivity : Activity() {
         scope.launch {
             StreamService.active.collectLatest { session ->
                 renderLens(StreamSession.LensState())
+                renderControls(StreamSession.ControlState())
                 renderInfo()
                 if (session != null) {
                     // 아직 Surface가 없으면 surfaceChanged에서 붙인다
                     if (settings.preview) preview?.let { session.setPreview(it) }
                     launch { session.stats.collect { renderInfo() } }
+                    launch { session.controlState.collect { renderControls(it) } }
                     session.lens.collect {
                         renderLens(it)
                         renderInfo()
@@ -287,6 +291,10 @@ class MainActivity : Activity() {
         resolution = chip("해상도") { showModes(false) }
         rate = chip("FPS") { showModes(true) }
         quality = chip("화질") { showQuality() }
+        adjustButton = chip("조정") { showControls(controlsPanel.visibility != View.VISIBLE) }
+        adjustButton.contentDescription = "화면 조정"
+        controlsPanel = ControlsPanel(this, change = { c -> StreamService.active.value?.adjust(c) },
+            close = { showControls(false) }).apply { visibility = View.GONE }
         previewView = SurfaceView(this).apply {
             holder.setFixedSize(1280, 720)
             holder.addCallback(object : SurfaceHolder.Callback {
@@ -389,7 +397,7 @@ class MainActivity : Activity() {
                 }
             })
         }
-        val settingsRow = row(resolution, rate, quality)
+        val settingsRow = row(resolution, rate, quality, adjustButton)
         val actions = row(statusView, aeAfButton, dimButton, settingsButton, toggleButton)
         val top = strip(true).apply { addView(settingsRow) }
         val bottom = strip(false).apply {
@@ -424,6 +432,7 @@ class MainActivity : Activity() {
             // Move the service controls beside the format controls on wide screens.
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 val wide = width - paddingLeft - paddingRight >= dp(600)
+                placeControls()
                 if (wide != (actions.parent === top)) {
                     (actions.parent as LinearLayout).removeView(actions)
                     top.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -440,10 +449,46 @@ class MainActivity : Activity() {
             addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
             addView(infoView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { marginStart = dp(12) })
+            addView(controlsPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) })
             // 위쪽 버튼 줄 바로 아래에 둔다 (가로·세로에 따라 줄 높이가 달라진다)
             top.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> infoView.translationY = (v.height + dp(4)).toFloat() }
         }
         setContentView(root)
+    }
+
+    private fun showControls(show: Boolean) {
+        controlsPanel.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    /** 세로에서는 아래쪽, 가로에서는 오른쪽에 두어 영상을 보면서 조정할 수 있게 한다. */
+    private fun placeControls() {
+        val w = root.width - root.paddingLeft - root.paddingRight
+        val wide = w >= dp(600)
+        val lp = controlsPanel.layoutParams as FrameLayout.LayoutParams
+        val want = if (wide) dp(350) else FrameLayout.LayoutParams.MATCH_PARENT
+        if (lp.width == want) return
+        controlsPanel.post {
+            controlsPanel.layoutParams = FrameLayout.LayoutParams(want, -2,
+                if (wide) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (controlsPanel.visibility == View.VISIBLE) {
+            showControls(false)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    private fun renderControls(state: StreamSession.ControlState) {
+        controlsPanel.render(state)
+        adjustButton.isEnabled = state.support != null
+        adjustButton.alpha = if (state.support != null) 1f else 0.6f
+        adjustButton.setTextColor(if (state.controls.changed) accent else Color.WHITE)
+        if (state.support == null) showControls(false)
     }
 
     private fun renderLens(state: StreamSession.LensState) {

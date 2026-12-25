@@ -8,7 +8,7 @@ TCP 포트에서 폰 앱과 같은 프로토콜로 응답한다 (영상 바이�
 진짜 OBS에 붙여 볼 때 (영상이 디코딩돼야 "스트리밍 중"이 된다):
   ffmpeg -f lavfi -i testsrc2=s=1280x720:r=30 -t 4 -c:v libx264 -bf 0 -g 30 -x264-params aud=1 -bsf:v h264_mp4toannexb a.h264
   python tools/fake_device.py --h264 a.h264 --stdin
---stdin: 폰에서 조작한 것처럼 한 줄씩 입력한다.  zoom 2.5 | lens 0/3 | lens 1 | lock | unlock | auto
+--stdin: 폰에서 조작한 것처럼 한 줄씩 입력한다.  zoom 2.5 | lens 0/3 | lens 1 | lock | unlock | auto | set {"wb": "daylight"}
 """
 from __future__ import annotations
 
@@ -27,13 +27,15 @@ HEADER = struct.Struct(">QI")
 FAKE_ENCODE_LATENCY_US = 40_000
 
 CAPS = {
-    "type": "capabilities", "protocol": 1, "liveLens": True, "liveReconfig": True,
+    "type": "capabilities", "protocol": 1, "liveLens": True, "liveReconfig": True, "imageControls": True,
     "device": {"manufacturer": "Fake", "model": "LensBridge-Sim", "sdk": 35, "release": "15"},
     "app": {"versionName": "0.1.0-fake", "versionCode": 1, "logEpoch": 0},
     "cameras": [
         {"id": "0", "facing": "back", "logical": True, "physicalIds": ["2", "3"], "ois": True,
          "videoStabilization": ["off", "on", "preview"], "fpsRanges": [[15, 30], [30, 30], [60, 60]],
          "sizes": [[3840, 2160], [1920, 1080]], "tenBit": True, "zoomRange": [0.6, 10.0],
+         "wbModes": "auto,lock,incandescent,fluorescent,daylight,cloudy", "evMin": -2.0, "evMax": 2.0, "evStep": 1 / 3,
+         "manualExposure": True, "isoMin": 50, "isoMax": 6400, "flash": True,
          "zoomMin": 0.6, "zoomMax": 10.0, "focalLengths": [6.7], "focalLength": 6.7, "fovH": 84.5, "focal35": 24,
          "timestampSource": "realtime", "oisSamples": True},
         {"id": "2", "physicalOf": "0", "facing": "back", "logical": False, "physicalIds": [], "ois": False,
@@ -44,13 +46,16 @@ CAPS = {
          "videoStabilization": ["off", "on"], "fpsRanges": [[30, 30]], "sizes": [[1920, 1080]],
          "tenBit": False, "focalLengths": [19.0], "focalLength": 19.0, "fovH": 18.9, "focal35": 108, "timestampSource": "realtime",
          "oisSamples": False},
-        {"id": "1", "facing": "front", "logical": False, "physicalIds": [], "ois": False,
+        {"id": "1", "wbModes": "auto,lock", "evMin": -2.0, "evMax": 2.0, "manualExposure": False, "flash": False, "facing": "front", "logical": False, "physicalIds": [], "ois": False,
          "videoStabilization": ["off"], "fpsRanges": [[30, 30]], "sizes": [[1920, 1080]],
          "tenBit": False, "timestampSource": "realtime", "oisSamples": False},
     ],
     "encoders": [{"name": "c2.fake.hevc.encoder", "mime": "video/hevc", "hardware": True,
                   "maxWidth": 3840, "maxHeight": 2160, "maxBitrate": 100_000_000, "main10": True, "cbr": True}],
 }
+
+
+DEFAULT_CONTROLS = {"wb": "auto", "ev": 0.0, "manual": False, "iso": 400, "shutter": 60, "torch": False}
 
 
 class Device:
@@ -69,6 +74,7 @@ class Device:
         self.focus: dict = {}
         self.locked = False
         self.zoom = 1.0
+        self.controls = dict(DEFAULT_CONTROLS)
         self.frames: list[bytes] = []  # --h264: 액세스 유닛별 H.264 (비면 더미)
 
     def user(self, line: str) -> None:
@@ -81,11 +87,21 @@ class Device:
             self.config = {**(self.config or {}), "cameraId": camera}
             self.fixed = physical or None
             self.send_lens(1.0)
+        elif cmd == "set":  # 예: set {"wb": "daylight", "ev": 1}
+            self.set_controls(json.loads(arg))
         elif cmd in ("lock", "unlock", "auto"):
             self.locked = cmd == "lock"
             if cmd == "auto":
                 self.focus = {}
             self.send_control({"type": "focus", "locked": self.locked, **self.focus})
+
+    def set_controls(self, msg: dict) -> None:
+        """폰 앱의 changeControls 흉내: 수동만 켜면 자동 노출이 쓰던 값(1/120, ISO 160)에서 시작한다."""
+        new = {**self.controls, **{k: msg[k] for k in DEFAULT_CONTROLS if k in msg}}
+        if new["manual"] and not self.controls["manual"] and "iso" not in msg:
+            new.update(iso=160, shutter=120)
+        self.controls = new
+        self.send_control({"type": "controls", **new})
 
     def log(self, text: str) -> None:
         """폰 앱의 DiagLog 흉내: 줄 번호를 붙여 두고, getLogs 뒤로는 바로 보낸다."""
@@ -152,6 +168,9 @@ class Device:
                                        "videoMode": {"preview": "preview", "video": "video"}.get(effective, "off")})
                     self.fixed = msg.get("physicalCameraId")
                     self.send_lens(float(msg.get("zoom") or 1.0))
+                    self.controls = {**DEFAULT_CONTROLS, **msg.get("controls", {}), "torch": False}
+                    print(f"controls {json.dumps(self.controls)}", flush=True)
+                    self.send_control({"type": "controls", **self.controls})
                     self.streaming.set()
                 elif t == "reconfigure" and self.config:
                     self.config.update(msg)
@@ -167,6 +186,9 @@ class Device:
                     self.config.update(msg)
                     self.fixed = msg.get("physicalCameraId") or None
                     self.send_lens(float(msg.get("zoom") or 1.0))
+                elif t == "setControls":
+                    print(line.decode(), flush=True)
+                    self.set_controls(msg)
                 elif t == "setZoom":
                     if self.fixed:
                         self.send_control({"type": "notice", "message": "렌즈가 고정되어 있어 줌을 바꿀 수 없습니다"})

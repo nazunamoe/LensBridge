@@ -1,5 +1,6 @@
 // LensBridge OBS 소스: adb로 폰 앱에 연결해 HEVC/H.264 스트림을 받아 디코딩하고 비동기 비디오로 내보낸다.
 #include "adb.hpp"
+#include "controls_sync.hpp"
 #include "decoder.hpp"
 #include "help-window.hpp"
 #include "lens_sync.hpp"
@@ -188,6 +189,7 @@ public:
 			s.serial.resize(s.serial.find(' '));
 		s.port = int(obs_data_get_int(data, "port"));
 		const LensChoice lens = read_lens(data);
+		const ImageControls controls = read_controls(data);
 		if (!parse_resolution(obs_data_get_string(data, "resolution"), s.width, s.height)) {
 			s.width = 1920;
 			s.height = 1080;
@@ -214,6 +216,7 @@ public:
 		av_offset_ms_ = int(obs_data_get_int(data, "av_offset"));
 		Settings old;
 		LensSync::Change changed;
+		std::string controls_cmd;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old = settings_;
@@ -221,9 +224,15 @@ public:
 			changed = lens_sync_.from_obs(lens);
 			s.set_lens(lens_sync_.now());
 			settings_ = s;
-			if (changed.lens || changed.zoom)
+			const ControlsSync::Change adjusted = controls_sync_.from_obs(controls);
+			if (adjusted.any())
+				controls_cmd = controls_json(controls_sync_.now(), adjusted);
+			if (changed.lens || changed.zoom || adjusted.any())
 				obs_lens_ms_ = now_ms();
 		}
+		// 화면 조정은 연결·렌즈와 상관없이 바로 적용된다. 연결 전이면 start에 실려 간다.
+		if (!controls_cmd.empty() && controls_ready_)
+			send_control(controls_cmd);
 		const bool lens_changed = changed.lens;
 		if (!s.same_stream(old) && s.same_connection(old) && streaming_ && live_reconfig_) {
 			// 해상도·FPS·비트레이트·안정화·색: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
@@ -282,6 +291,12 @@ public:
 			send_control(std::string("{\"type\":\"setAeAfLock\",\"lock\":") + (ae_af_locked_ ? "false" : "true") + "}");
 	}
 
+	void toggle_torch()
+	{
+		if (streaming_ && controls_ready_)
+			send_control(std::string("{\"type\":\"setControls\",\"torch\":") + (torch_ ? "false" : "true") + "}");
+	}
+
 	void reset_focus()
 	{
 		if (streaming_)
@@ -297,21 +312,30 @@ public:
 
 	obs_properties_t *properties();
 
-	/** 폰에서 바꾼 렌즈·줌을 OBS 설정에 적는다. OBS UI 스레드에서만 부른다 (속성 창과 같은 설정을 고치므로). */
+	/** 폰에서 바꾼 렌즈·줌·화면 조정을 OBS 설정에 적는다. OBS UI 스레드에서만 부른다 (속성 창과 같은 설정을 고치므로). */
 	void write_lens_to_settings()
 	{
 		ObsData data(obs_source_get_settings(source_));
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			lens_write_queued_ = false;
-			const LensChoice in_obs = read_lens(data.d);
 			// 방금 OBS에서 바꾼 값이 아직 update()로 안 넘어왔으면 덮어쓰지 않는다
-			if (!in_obs.same_lens(lens_sync_.shown()) || in_obs.zoom != lens_sync_.shown().zoom || !lens_sync_.stale())
+			const LensChoice in_obs = read_lens(data.d);
+			const ImageControls adjusted = read_controls(data.d);
+			if (!in_obs.same_lens(lens_sync_.shown()) || in_obs.zoom != lens_sync_.shown().zoom ||
+			    !(adjusted == controls_sync_.shown()) || (!lens_sync_.stale() && !controls_sync_.stale()))
 				return;
 			const LensChoice &now = lens_sync_.now();
 			obs_data_set_string(data.d, "camera_id",
 					    (now.physical.empty() ? now.camera : now.camera + "/" + now.physical).c_str());
 			obs_data_set_double(data.d, "zoom", now.zoom);
+			const ImageControls &c = controls_sync_.now();
+			obs_data_set_string(data.d, "white_balance", c.wb.c_str());
+			obs_data_set_double(data.d, "ev", c.ev);
+			obs_data_set_bool(data.d, "manual_exposure", c.manual);
+			obs_data_set_int(data.d, "iso", c.iso);
+			obs_data_set_int(data.d, "shutter", c.shutter);
+			controls_sync_.written();
 			lens_sync_.written();
 		}
 		obs_source_update_properties(source_);
@@ -324,6 +348,39 @@ private:
 		split_camera_value(obs_data_get_string(data, "camera_id"), v.camera, v.physical);
 		v.zoom = obs_data_get_double(data, "zoom");
 		return v;
+	}
+
+	static ImageControls read_controls(obs_data_t *data)
+	{
+		ImageControls c;
+		c.wb = obs_data_get_string(data, "white_balance");
+		c.ev = obs_data_get_double(data, "ev");
+		c.manual = obs_data_get_bool(data, "manual_exposure");
+		c.iso = int(obs_data_get_int(data, "iso"));
+		c.shutter = int(obs_data_get_int(data, "shutter"));
+		return c;
+	}
+
+	static void put_controls(obs_data_t *o, const ImageControls &c, const ControlsSync::Change &which)
+	{
+		if (which.wb)
+			obs_data_set_string(o, "wb", c.wb.c_str());
+		if (which.ev)
+			obs_data_set_double(o, "ev", c.ev);
+		if (which.manual)
+			obs_data_set_bool(o, "manual", c.manual);
+		if (which.iso)
+			obs_data_set_int(o, "iso", c.iso);
+		if (which.shutter)
+			obs_data_set_int(o, "shutter", c.shutter);
+	}
+
+	static std::string controls_json(const ImageControls &c, const ControlsSync::Change &which)
+	{
+		ObsData cmd(obs_data_create());
+		obs_data_set_string(cmd.d, "type", "setControls");
+		put_controls(cmd.d, c, which);
+		return obs_data_get_json(cmd.d);
 	}
 
 	void lens_requested()
@@ -375,6 +432,7 @@ private:
 	void cleanup_after_exception()
 	{
 		streaming_ = false;
+		controls_ready_ = false;
 		control_.shutdown();
 		video_.shutdown();
 		stop_audio();
@@ -438,6 +496,10 @@ private:
 	int64_t obs_lens_ms_ = 0;   // OBS에서 마지막으로 바꾼 시각
 	int64_t phone_lens_ms_ = 0; // 폰이 마지막으로 알려 온 시각
 	bool lens_write_queued_ = false;
+	ControlsSync controls_sync_;                // 화이트밸런스·밝기·수동 노출 (mutex_)
+	std::atomic<bool> controls_supported_{false}; // 폰 앱이 setControls를 이해함 (capabilities.imageControls)
+	std::atomic<bool> controls_ready_{false};     // start를 보낸 뒤: 바뀐 값을 바로 보내도 된다
+	std::atomic<bool> torch_{false};              // 플래시. 저장하지 않는다 (OBS를 켤 때 저절로 켜지지 않게)
 	std::atomic<uint64_t> generation_{0};
 	std::atomic<bool> stopping_{false};
 	std::thread worker_;
@@ -596,6 +658,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	if (!connected)
 		app_checked_serial_.clear(); // 앱이 지워졌을 수도 있으니 다음에는 다시 확인
 	if (connected) {
+		torch_ = false;
 		ae_af_locked_ = false; // 폰은 새 송출을 자동 초점·노출로 시작한다
 		focus_point_ = false;
 		// start 요청
@@ -615,6 +678,13 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		obs_data_set_bool(start.d, "hdr", s.color != "bt709"); // color를 모르는 예전 앱용
 		obs_data_set_string(start.d, "color", s.color.c_str());
 		obs_data_set_string(start.d, "range", s.range.c_str());
+		{
+			ObsData controls(obs_data_create());
+			std::lock_guard<std::mutex> lock(mutex_);
+			put_controls(controls.d, controls_sync_.now(), {true, true, true, true, true});
+			obs_data_set_obj(start.d, "controls", controls.d);
+			controls_ready_ = controls_supported_.load(); // 이 뒤에 바뀌는 값은 setControls로 간다
+		}
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
 		lens_requested();
 		send_control(obs_data_get_json(start.d));
@@ -689,6 +759,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 
 	// 정리
 	const bool was_streaming = streaming_.exchange(false);
+	controls_ready_ = false;
 	control_.shutdown();
 	video_.shutdown();
 	stop_audio();
@@ -809,6 +880,7 @@ bool LensBridgeSource::connect_control(Adb &adb, const Settings &s, const std::s
 					continue;
 
 				live_lens_ = obs_data_get_bool(msg.d, "liveLens");
+				controls_supported_ = obs_data_get_bool(msg.d, "imageControls");
 				live_reconfig_ = obs_data_get_bool(msg.d, "liveReconfig");
 				pc_latency_ = obs_data_get_bool(msg.d, "pcLatency");
 				bool refresh;
@@ -923,7 +995,7 @@ void LensBridgeSource::queue_lens_write()
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		const int64_t now = now_ms();
-		if (lens_write_queued_ || !lens_sync_.stale() || now - obs_lens_ms_ < 1500 || now - phone_lens_ms_ < 400)
+		if (lens_write_queued_ || (!lens_sync_.stale() && !controls_sync_.stale()) || now - obs_lens_ms_ < 1500 || now - phone_lens_ms_ < 400)
 			return;
 		lens_write_queued_ = true;
 	}
@@ -1036,6 +1108,25 @@ void LensBridgeSource::handle_control(const std::string &line)
 			       obs_data_get_double(msg.d, "y"), ae_af_locked_ ? ", AE/AF 고정" : "");
 		else
 			LB_LOG(LOG_INFO, "초점·노출 자동%s", ae_af_locked_ ? ", AE/AF 고정" : "");
+	} else if (type == "controls") {
+		{
+			ImageControls c;
+			std::lock_guard<std::mutex> lock(mutex_);
+			c.wb = obs_data_get_string(msg.d, "wb");
+			c.ev = obs_data_get_double(msg.d, "ev");
+			c.manual = obs_data_get_bool(msg.d, "manual");
+			c.iso = int(obs_data_get_int(msg.d, "iso"));
+			c.shutter = int(obs_data_get_int(msg.d, "shutter"));
+			if (!c.wb.empty() && !(c == controls_sync_.now())) {
+				controls_sync_.from_phone(c);
+				phone_lens_ms_ = now_ms();
+			}
+		}
+		const bool torch = obs_data_get_bool(msg.d, "torch");
+		if (torch_.exchange(torch) != torch) {
+			LB_LOG(LOG_INFO, "플래시 %s", torch ? "켜짐" : "꺼짐");
+			obs_source_update_properties(source_);
+		}
 	} else if (type == "pong") {
 		last_pong_ms_ = now_ms();
 		const int64_t now_us = int64_t(os_gettime_ns() / 1000);
@@ -1379,6 +1470,22 @@ static bool ae_af_lock_clicked(obs_properties_t *, obs_property_t *, void *data)
 	return false;
 }
 
+static bool torch_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	static_cast<LensBridgeSource *>(data)->toggle_torch();
+	return false;
+}
+
+/** 수동 노출이면 밝기(노출 보정)가 듣지 않으므로 끈다. */
+static bool manual_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	obs_property_t *ev = obs_properties_get(props, "ev");
+	const bool usable = !obs_data_get_bool(settings, "manual_exposure") && obs_property_float_max(ev) > obs_property_float_min(ev);
+	const bool changed = obs_property_enabled(ev) != usable;
+	obs_property_set_enabled(ev, usable);
+	return changed;
+}
+
 static bool focus_reset_clicked(obs_properties_t *, obs_property_t *, void *data)
 {
 	static_cast<LensBridgeSource *>(data)->reset_focus();
@@ -1455,12 +1562,17 @@ obs_properties_t *LensBridgeSource::properties()
 	const auto selected = s.physical_id.empty() ? s.camera_id : s.camera_id + "/" + s.physical_id;
 	bool found_camera = selected == "0";
 	bool any_cam = false;
+	double ev_min = -2.0, ev_max = 2.0;
+	int iso_min = 50, iso_max = 6400;
+	bool manual_ok = true, flash_ok = true, controls_ok = true; // 연결 전에는 다 되는 것으로 보여 준다
+	std::string wb_modes = ",auto,lock,incandescent,fluorescent,daylight,cloudy,";
 	double zoom_min = 0.5, zoom_max = 10.0;
 	bool zoom_known = false;
 	bool colors_known = false, has_hlg = false, has_pq = false;
 	if (!caps.empty()) {
 		ObsData msg(obs_data_create_from_json(caps.c_str()));
 		obs_data_array_t *cams = msg.d ? obs_data_get_array(msg.d, "cameras") : nullptr;
+		controls_ok = msg.d && obs_data_get_bool(msg.d, "imageControls");
 		for (size_t i = 0; cams && i < obs_data_array_count(cams); i++) {
 			obs_data_t *c = obs_data_array_item(cams, i);
 			const std::string id = obs_data_get_string(c, "id");
@@ -1505,6 +1617,18 @@ obs_properties_t *LensBridgeSource::properties()
 				zoom_max = obs_data_get_double(c, "zoomMax");
 				zoom_known = zoom_max > zoom_min;
 			}
+			// 화면 조정: 물리 렌즈를 고정해도 논리 카메라가 받으므로 논리 카메라가 할 수 있는 것을 본다
+			if (parent.empty() && id == s.camera_id && controls_ok) {
+				ev_min = obs_data_get_double(c, "evMin"); // 없으면 0 → 조절 불가
+				ev_max = obs_data_get_double(c, "evMax");
+				manual_ok = obs_data_get_bool(c, "manualExposure");
+				if (manual_ok) {
+					iso_min = int(obs_data_get_int(c, "isoMin"));
+					iso_max = int(obs_data_get_int(c, "isoMax"));
+				}
+				flash_ok = obs_data_get_bool(c, "flash");
+				wb_modes = std::string(",") + obs_data_get_string(c, "wbModes") + ",";
+			}
 			obs_data_release(c);
 		}
 		obs_data_array_release(cams);
@@ -1524,6 +1648,58 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.1);
 	obs_property_float_set_suffix(zoom, "x");
 	add_tip(zoom, zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
+
+	// 화면 조정: 재연결 없이 바로 적용된다
+	ImageControls adjusted;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		adjusted = controls_sync_.now();
+	}
+	obs_properties_t *adjust = obs_properties_create();
+	if (!controls_ok)
+		obs_properties_add_text(adjust, "controls_note", T("Controls.OldApp"), OBS_TEXT_INFO);
+	obs_property_t *wb = obs_properties_add_list(adjust, "white_balance", T("WhiteBalance"), OBS_COMBO_TYPE_LIST,
+						     OBS_COMBO_FORMAT_STRING);
+	const std::pair<const char *, const char *> wb_names[] = {
+		{"auto", T("WhiteBalance.Auto")},
+		{"lock", T("WhiteBalance.Lock")},
+		{"incandescent", T("WhiteBalance.Incandescent")},
+		{"fluorescent", T("WhiteBalance.Fluorescent")},
+		{"daylight", T("WhiteBalance.Daylight")},
+		{"cloudy", T("WhiteBalance.Cloudy")},
+	};
+	for (const auto &w : wb_names)
+		if (wb_modes.find(std::string(",") + w.first + ",") != std::string::npos || adjusted.wb == w.first)
+			obs_property_list_add_string(wb, w.second, w.first);
+	add_tip(wb, T("WhiteBalance.Description"));
+	obs_property_t *ev = obs_properties_add_float_slider(adjust, "ev", T("Ev"), ev_min, ev_max, 0.1);
+	obs_property_float_set_suffix(ev, " EV");
+	add_tip(ev, T("Ev.Description"));
+
+	obs_properties_t *manual = obs_properties_create();
+	obs_property_t *shutter = obs_properties_add_list(manual, "shutter", T("Shutter"), OBS_COMBO_TYPE_LIST,
+							  OBS_COMBO_FORMAT_INT);
+	bool found_shutter = false;
+	for (int n : {24, 25, 30, 40, 48, 50, 60, 80, 100, 120, 160, 200, 240, 320, 400, 500, 640, 800, 1000, 1600, 2000,
+		      4000, 8000}) {
+		if (n < s.fps && n != adjusted.shutter)
+			continue; // 한 프레임보다 긴 셔터는 쓸 수 없다
+		if (!found_shutter && n > adjusted.shutter)
+			obs_property_list_add_int(shutter, ("1/" + std::to_string(adjusted.shutter)).c_str(), adjusted.shutter);
+		found_shutter |= n >= adjusted.shutter;
+		obs_property_list_add_int(shutter, ("1/" + std::to_string(n)).c_str(), n);
+	}
+	obs_properties_add_int_slider(manual, "iso", T("Iso"), iso_min, iso_max, 10);
+	obs_property_t *manual_group =
+		obs_properties_add_group(adjust, "manual_exposure", T("Manual"), OBS_GROUP_CHECKABLE, manual);
+	obs_property_set_enabled(manual_group, manual_ok && controls_ok);
+	obs_property_set_modified_callback(manual_group, manual_changed);
+	obs_property_t *torch = obs_properties_add_button2(adjust, "torch", torch_ && live ? T("Torch.Off") : T("Torch.On"),
+							   torch_clicked, this);
+	obs_property_set_enabled(torch, live && flash_ok && controls_ok);
+	obs_property_t *controls_group =
+		obs_properties_add_group(props, "image_controls", T("Controls"), OBS_GROUP_NORMAL, adjust);
+	obs_property_set_enabled(controls_group, controls_ok);
 
 	obs_property_t *res = obs_properties_add_list(props, "resolution", T("Resolution"), OBS_COMBO_TYPE_EDITABLE,
 						      OBS_COMBO_FORMAT_STRING);
@@ -1631,6 +1807,11 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "port", kDefaultPort);
 	obs_data_set_default_string(settings, "camera_id", "0");
 	obs_data_set_default_double(settings, "zoom", 1.0);
+	obs_data_set_default_string(settings, "white_balance", "auto");
+	obs_data_set_default_double(settings, "ev", 0.0);
+	obs_data_set_default_bool(settings, "manual_exposure", false);
+	obs_data_set_default_int(settings, "iso", 400);
+	obs_data_set_default_int(settings, "shutter", 60);
 	obs_data_set_default_string(settings, "resolution", "1920x1080");
 	obs_data_set_default_int(settings, "fps", 30);
 	obs_data_set_default_string(settings, "codec", "h264");

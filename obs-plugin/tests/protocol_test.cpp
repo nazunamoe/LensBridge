@@ -1,5 +1,6 @@
 // OBS 없이 빌드되는 프로토콜·adb 파서 테스트.
 #include "../src/adb.hpp"
+#include "../src/controls_sync.hpp"
 #include "../src/lens_sync.hpp"
 #include "../src/protocol.hpp"
 
@@ -235,6 +236,39 @@ static void test_lens_sync()
 	CHECK(o.now().zoom == 1.3);
 }
 
+static void test_controls_sync()
+{
+	ControlsSync s;
+	ImageControls v;
+	CHECK(s.from_obs(v).any());
+	CHECK(!s.from_obs(v).any() && !s.stale());
+
+	// 폰에서 바꾼 뒤 OBS의 다른 설정이 갱신돼도 폰 값을 지킨다
+	ImageControls phone = v;
+	phone.wb = "lock";
+	phone.ev = 1.0;
+	s.from_phone(phone);
+	CHECK(!s.from_obs(v).any() && s.stale() && s.now().wb == "lock");
+
+	// OBS에서 수동 노출만 켜면 그 항목만 보내고, 폰이 정해 준 ISO·셔터를 받아 적는다
+	v.manual = true;
+	auto c = s.from_obs(v);
+	CHECK(c.manual && !c.wb && !c.ev && !c.iso && !c.shutter);
+	CHECK(s.now().manual && s.now().wb == "lock");
+	phone = s.now();
+	phone.iso = 160;
+	phone.shutter = 120;
+	s.from_phone(phone);
+	CHECK(s.stale() && s.now().iso == 160);
+	s.written();
+	CHECK(!s.stale() && !s.from_obs(s.now()).any());
+
+	// 폰이 float으로 돌려준 밝기의 오차는 바뀐 것이 아니다
+	phone.ev = 1.0000001;
+	s.from_phone(phone);
+	CHECK(!s.stale() && s.now().ev == 1.0);
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -248,6 +282,7 @@ int main()
 	test_latency_stats();
 	test_audio_aligner();
 	test_lens_sync();
+	test_controls_sync();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);
 		return EXIT_FAILURE;

@@ -23,6 +23,7 @@ import android.util.Range
 import android.view.Surface
 import java.util.concurrent.Executor
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.json.JSONObject
 
 /** 실제로 열 카메라: 논리 카메라 ID + (선택) 그 안의 물리 렌즈 ID */
@@ -93,6 +94,16 @@ class CameraController(
     private var antiFlicker = AntiFlicker.AUTO
     private var antiFlickerModes = IntArray(0)
 
+    // ---- 화면 조정: 화이트밸런스·노출 보정·수동 노출·플래시 (카메라 스레드에서만 바꾼다)
+    private var controls = ImageControls()
+    private var support = ControlSupport()
+    private var awbLocked = false
+    private var awbLockPendingMs = 0L // 색이 자리 잡으면 고정하려고 기다리는 중 (0이면 아님)
+    /** 자동 노출이 마지막으로 쓴 (ISO, 노출 시간 ns). 수동으로 바꿀 때 이 값에서 시작한다. */
+    @Volatile
+    var autoExposure: Pair<Int, Long>? = null
+        private set
+
     // ---- 초점·노출 (카메라 스레드에서만 바꾼다)
     private var outputAspect = 16f / 9f
     private var maxAfRegions = 0
@@ -138,6 +149,7 @@ class CameraController(
         canFocus = (chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f &&
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
         antiFlickerModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        support = ControlSupport.of(chars)
         if (config.height > 0) outputAspect = config.width.toFloat() / config.height
         requestedZoom = config.zoom
         openedSurface = surface
@@ -268,6 +280,10 @@ class CameraController(
             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab.videoMode)
             applyAntiFlicker(this)
         }
+        // 색 고정은 새 세션의 자동 화이트밸런스가 자리 잡은 뒤에 다시 건다
+        awbLocked = false
+        awbLockPendingMs = 0L
+        applyControls(builder)
         // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
         defaultAfRegions = builder.get(CaptureRequest.CONTROL_AF_REGIONS)
         defaultAeRegions = builder.get(CaptureRequest.CONTROL_AE_REGIONS)
@@ -300,6 +316,7 @@ class CameraController(
                         s.setRepeatingRequest(builder.build(), captureCallback, handler)
                         if (view != null) watchStall(s, lastResultMs)
                         resumeFocus() // 렌즈를 바꿔도 고른 지점·고정을 이어 간다
+                        if (controls.whiteBalance == WhiteBalance.LOCK) awbLockPendingMs = SystemClock.elapsedRealtime()
                     } catch (e: Exception) {
                         session = null
                         requestBuilder = null
@@ -447,6 +464,7 @@ class CameraController(
             else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
         )
         applyMetering(b)
+        applyControls(b)
         b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
         b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
         try {
@@ -486,6 +504,78 @@ class CameraController(
             if ((settled && waited > AE_SETTLE_MIN_MS) || waited > AE_SETTLE_MAX_MS) {
                 aeLockPendingMs = 0L
                 aeLocked = true
+                updateRepeating(null)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 화면 조정
+
+    /** 카메라를 열기 전이나 세션을 새로 만들기 전에 값을 넘겨받는다 (세션을 만들 때 적용된다). */
+    fun restoreControls(value: ImageControls) {
+        handler.post { controls = value }
+    }
+
+    /** 송출 중에 바로 바꾼다 (세션은 그대로, 반복 요청만). 값은 이미 이 카메라에 맞춰져 있다. */
+    fun setControls(value: ImageControls) {
+        handler.post {
+            if (closed || value == controls) return@post
+            val old = controls
+            controls = value
+            if (value.whiteBalance != old.whiteBalance) {
+                awbLocked = false
+                awbLockPendingMs = 0L
+                if (value.whiteBalance == WhiteBalance.LOCK) {
+                    // 자동으로 맞춰진 색이면 바로 붙잡고, 다른 모드였으면 자동이 자리 잡기를 기다린다
+                    if (old.whiteBalance == WhiteBalance.AUTO && requestBuilder != null) awbLocked = true
+                    else awbLockPendingMs = SystemClock.elapsedRealtime()
+                }
+            }
+            if (old.manual && !value.manual && wantLock) {
+                // 자동 노출로 돌아가면 먼저 노출을 맞춘 뒤 다시 고정한다
+                aeLocked = false
+                aeLockPendingMs = SystemClock.elapsedRealtime()
+            }
+            updateRepeating(null)
+        }
+    }
+
+    private fun applyControls(b: CaptureRequest.Builder) {
+        val manual = controls.manual && support.manual
+        b.set(CaptureRequest.CONTROL_AE_MODE,
+            if (manual) CameraMetadata.CONTROL_AE_MODE_OFF else CameraMetadata.CONTROL_AE_MODE_ON)
+        if (manual) {
+            val frameNs = 1_000_000_000L / (openedFps?.upper ?: 30).coerceAtLeast(1)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, controls.iso.coerceIn(support.isoMin, support.isoMax))
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (1_000_000_000L / controls.shutter.coerceAtLeast(1))
+                .coerceAtMost(frameNs).coerceIn(support.exposureMinNs, support.exposureMaxNs))
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs) // 셔터가 짧아도 FPS는 그대로
+        }
+        if (support.hasEv) b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+            (controls.ev.coerceIn(support.evMin, support.evMax) / support.evStep).roundToInt())
+        if (controls.whiteBalance in support.whiteBalance) {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, controls.whiteBalance.cameraMode)
+            if (WhiteBalance.LOCK in support.whiteBalance) b.set(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
+        }
+        if (support.flash) b.set(CaptureRequest.FLASH_MODE,
+            if (controls.torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
+    }
+
+    /** 자동 노출 값을 기억해 두고, 색이 자리 잡으면 고정한다. */
+    private fun handleControlsResult(request: CaptureRequest, result: CaptureResult) {
+        if (request.get(CaptureRequest.CONTROL_AE_MODE) != CameraMetadata.CONTROL_AE_MODE_OFF) {
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            // 일부 기기는 센서 ISO 위에 디지털 증폭을 더 얹는다 (100 = 1배)
+            val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+            if (iso != null && exposure != null) autoExposure = (iso.toLong() * boost / 100).toInt() to exposure
+        }
+        if (awbLockPendingMs != 0L) {
+            val waited = SystemClock.elapsedRealtime() - awbLockPendingMs
+            val settled = result.get(CaptureResult.CONTROL_AWB_STATE) == CameraMetadata.CONTROL_AWB_STATE_CONVERGED
+            if ((settled && waited > AE_SETTLE_MIN_MS) || waited > AE_SETTLE_MAX_MS) {
+                awbLockPendingMs = 0L
+                awbLocked = true
                 updateRepeating(null)
             }
         }
@@ -603,6 +693,7 @@ class CameraController(
             if (closed || session !== this@CameraController.session) return
             lastResultMs = SystemClock.elapsedRealtime()
             handleFocusResult(request, result)
+            handleControlsResult(request, result)
             val ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) ?: -1
             val vs = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: -1
             if (ois != lastOis || vs != lastVs) {
