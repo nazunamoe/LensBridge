@@ -100,7 +100,7 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
  "codec":"hevc","stabilization":"preview","hdr":false}}
 {"type":"stabilization","ois":true,"videoMode":"preview"}
 {"type":"status","thermal":0,"battery":87,"charging":true,"bitrateKbps":30000}
-{"type":"lens","activePhysicalId":"2","fixed":false,"zoom":0.6}
+{"type":"lens","cameraId":"0","activePhysicalId":"2","fixed":false,"zoom":0.6}
 {"type":"notice","message":"..."}
 {"type":"pong","t":123456789,"deviceUs":987654321}
 {"type":"error","message":"..."}
@@ -114,6 +114,9 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 `lock` 이면 초점을 그 자리에 두고 노출이 자리 잡으면 고정한다(AE_LOCK). `setAeAfLock` 은 지금 상태 그대로 고정·해제,
 `resetFocus` 는 화면 전체 자동으로 되돌린다. 폰은 바뀔 때마다 `focus` 로 알린다(x·y가 없으면 자동).
 렌즈를 바꾸거나 카메라를 다시 열어도 지점·고정을 이어 간다 (고정은 새 렌즈의 노출이 자리 잡은 뒤).
+
+렌즈·줌은 PC와 폰 양쪽에서 바꿀 수 있고 마지막에 바꾼 쪽이 이긴다. PC는 `lens` 로 받은 값을 기억해 두었다가
+`reconfigure` 와 다시 연결할 때의 `start` 에 그대로 넣는다 (OBS에서 렌즈·줌을 직접 바꿨을 때만 OBS 값을 보낸다).
 
 재구성: `capabilities.liveReconfig` 가 true면 PC는 해상도·FPS·비트레이트·안정화·HDR이 바뀔 때 다시 연결하지 않고
 `reconfigure` 를 보낸다. 폰은 비트레이트만 바뀌었으면 바로 적용하고, 나머지는 연결을 유지한 채 인코더·카메라만 새로 만든다

@@ -1,5 +1,6 @@
 // OBS 없이 빌드되는 프로토콜·adb 파서 테스트.
 #include "../src/adb.hpp"
+#include "../src/lens_sync.hpp"
 #include "../src/protocol.hpp"
 
 #include <cstdio>
@@ -174,6 +175,66 @@ static void test_audio_aligner()
 	CHECK(p.reset && p.ts == uint64_t(9000 * ms));
 }
 
+static LensChoice lens(const char *camera, const char *physical, double zoom)
+{
+	LensChoice v;
+	v.camera = camera;
+	v.physical = physical;
+	v.zoom = zoom;
+	return v;
+}
+
+static void test_lens_sync()
+{
+	// 폰에서 줌을 바꾼 뒤 OBS에서 색 공간을 바꿈 → 렌즈·줌 설정은 그대로 다시 들어온다 → 폰의 줌을 지킨다
+	LensSync s;
+	auto c = s.from_obs(lens("0", "", 1.0));
+	CHECK(c.lens && c.zoom);
+	s.requested();
+	s.from_phone("0", "", 1.0);
+	CHECK(!s.stale());
+	s.from_phone("0", "", 2.5);
+	c = s.from_obs(lens("0", "", 1.0));
+	CHECK(!c.lens && !c.zoom);
+	CHECK(s.now().zoom == 2.5 && s.stale());
+
+	// OBS 설정에 적은 뒤 같은 값이 돌아와도 바뀐 것으로 보지 않는다
+	s.written();
+	c = s.from_obs(lens("0", "", 2.5));
+	CHECK(!c.lens && !c.zoom && !s.stale());
+
+	// OBS에서 줌을 바꾸면 OBS가 이긴다. 렌즈는 폰에서 고른 것을 지킨다
+	s.from_phone("0", "3", 1.0);
+	c = s.from_obs(lens("0", "", 4.0));
+	CHECK(!c.lens && c.zoom);
+	CHECK(s.now().physical == "3" && s.now().zoom == 4.0);
+
+	// OBS에서 렌즈를 바꾸면 그 렌즈로
+	c = s.from_obs(lens("1", "", 4.0));
+	CHECK(c.lens && !c.zoom && s.now().camera == "1" && s.now().physical.empty());
+
+	// 폰이 물리 렌즈 고정을 거부 → 고른 렌즈를 지우지 않는다. 그 뒤 줌 보고가 와도 마찬가지
+	LensSync r;
+	r.from_obs(lens("0", "2", 1.0));
+	r.requested();
+	r.from_phone("0", "", 1.0);
+	r.from_phone("0", "", 3.0);
+	CHECK(r.now().physical == "2" && r.now().zoom == 3.0);
+	// 받아들인 뒤 폰에서 자동 렌즈로 바꾼 것은 반영한다
+	r.requested();
+	r.from_phone("0", "2", 1.0);
+	r.from_phone("0", "", 1.0);
+	CHECK(r.now().physical.empty() && r.stale());
+
+	// 예전 앱: cameraId 없음, 폰의 반올림 오차는 무시, 이상한 줌 값은 버린다
+	LensSync o;
+	o.from_obs(lens("1", "", 1.3));
+	o.from_phone("", "", 1.2999);
+	CHECK(o.now().camera == "1" && o.now().zoom == 1.3 && !o.stale());
+	o.from_phone("", "", 0.0);
+	CHECK(o.now().zoom == 1.3);
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -186,6 +247,7 @@ int main()
 	test_clock_sync();
 	test_latency_stats();
 	test_audio_aligner();
+	test_lens_sync();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);
 		return EXIT_FAILURE;
