@@ -2,6 +2,7 @@
 #include "adb.hpp"
 #include "controls_sync.hpp"
 #include "decoder.hpp"
+#include "diag-log.hpp"
 #include "help-window.hpp"
 #include "lens_sync.hpp"
 #include "net.hpp"
@@ -11,6 +12,7 @@
 #include <media-io/video-io.h>
 #include <util/platform.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -28,7 +30,7 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
-#define LB_LOG(level, fmt, ...) blog(level, "[LensBridge] " fmt, ##__VA_ARGS__)
+#define LB_LOG(level, ...) lensbridge::diag_log(level, __VA_ARGS__)
 #define T(key) obs_module_text(key)
 
 using namespace lensbridge;
@@ -178,6 +180,8 @@ public:
 		interrupt();
 		if (worker_.joinable())
 			worker_.join();
+		if (cpu_usage_)
+			os_cpu_usage_info_destroy(cpu_usage_);
 	}
 
 	void update(obs_data_t *data)
@@ -311,6 +315,7 @@ public:
 	}
 
 	obs_properties_t *properties();
+	void save_log();
 
 	/** 폰에서 바꾼 렌즈·줌·화면 조정을 OBS 설정에 적는다. OBS UI 스레드에서만 부른다 (속성 창과 같은 설정을 고치므로). */
 	void write_lens_to_settings()
@@ -467,6 +472,7 @@ private:
 	void output_frame(const AVFrame *frame, int64_t pts_us);
 	bool recv_video(void *data, size_t len, uint64_t gen);
 	bool should_skip(const PacketHeader &h);
+	void flush_sample(int64_t now_ns);
 	void log_phone_line(int64_t epoch, int64_t seq, const char *line);
 
 	obs_source_t *source_;
@@ -544,6 +550,15 @@ private:
 	// 폰 로그 중복 방지 (control 스레드)
 	int64_t log_epoch_ = -1;
 	int64_t log_seq_ = 0;
+	/** 5초마다 진단 로그에 남기는 측정값 (영상 수신 스레드 전용). 어디서 밀리는지 가른다. */
+	struct Sample {
+		int64_t start_ns = 0, last_arrival_ns = 0;
+		int64_t frames = 0, bytes = 0, skipped = 0, keyframes = 0;
+		int64_t wait_ns = 0, decode_ns = 0, decode_max_ns = 0, output_ns = 0, output_max_ns = 0;
+		int64_t gap_max_ns = 0, lag_sum_ns = 0, lag_max_ns = 0;
+		uint32_t obs_frames = 0, obs_lagged = 0;
+	} sample_;
+	os_cpu_usage_info_t *cpu_usage_ = nullptr;
 	// 밀린 영상 버리기
 	int64_t lag_base_ns_ = 0;
 	bool lag_base_set_ = false;
@@ -638,6 +653,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		return false;
 	}
 	const std::string serial = dev->serial;
+	diag_mask(serial);
 
 	if (app_checked_serial_ != serial && !adb.is_app_installed(serial)) {
 		set_status(T("Status.NoApp"));
@@ -716,10 +732,12 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 			       decoder_.hw_name().empty() ? (s.hw_decode ? "CPU (GPU 사용 불가)" : "CPU")
 							  : ("GPU " + decoder_.hw_name()).c_str());
 
+			sample_ = Sample();
 			std::vector<uint8_t> payload;
 			uint8_t header_buf[kHeaderSize];
 			while (!stopping_ && generation_.load() == gen) {
 				PacketHeader h;
+				const int64_t wait_start = int64_t(os_gettime_ns());
 				if (!recv_video(header_buf, kHeaderSize, gen))
 					break;
 				if (!parse_header(header_buf, h)) {
@@ -729,14 +747,37 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 				payload.resize(h.size);
 				if (h.size && !recv_video(payload.data(), h.size, gen))
 					break;
+				const int64_t arrived = int64_t(os_gettime_ns());
+				sample_.wait_ns += arrived - wait_start;
+				flush_sample(arrived);
 				if (h.config) {
 					decoder_.set_config(payload.data(), payload.size());
 					continue;
 				}
-				if (should_skip(h))
+				sample_.frames++;
+				sample_.bytes += int64_t(h.size);
+				sample_.keyframes += h.keyframe;
+				if (sample_.last_arrival_ns)
+					sample_.gap_max_ns = std::max(sample_.gap_max_ns, arrived - sample_.last_arrival_ns);
+				sample_.last_arrival_ns = arrived;
+				if (should_skip(h)) {
+					sample_.skipped++;
 					continue;
-				if (decoder_.decode(payload.data(), payload.size(), h.pts_us, h.keyframe,
-						    [this](const AVFrame *f, int64_t pts) { output_frame(f, pts); }))
+				}
+				const int64_t output_before = sample_.output_ns;
+				const bool decoded = decoder_.decode(payload.data(), payload.size(), h.pts_us, h.keyframe,
+						    [this](const AVFrame *f, int64_t pts) {
+							    const int64_t t = int64_t(os_gettime_ns());
+							    output_frame(f, pts);
+							    const int64_t took = int64_t(os_gettime_ns()) - t;
+							    sample_.output_ns += took;
+							    sample_.output_max_ns = std::max(sample_.output_max_ns, took);
+						    });
+				const int64_t decode_ns =
+					int64_t(os_gettime_ns()) - arrived - (sample_.output_ns - output_before);
+				sample_.decode_ns += decode_ns;
+				sample_.decode_max_ns = std::max(sample_.decode_max_ns, decode_ns);
+				if (decoded)
 					continue;
 				if (!decoder_.hw_name().empty() && decoder_.fallback_to_software()) {
 					// GPU 디코딩이 이 스트림을 못 다룬다 → CPU로 바꾸고 키프레임부터 다시
@@ -833,6 +874,8 @@ bool LensBridgeSource::should_skip(const PacketHeader &h)
 		lag_base_set_ = true;
 	}
 	const int64_t lag = offset - lag_base_ns_;
+	sample_.lag_sum_ns += lag;
+	sample_.lag_max_ns = std::max(sample_.lag_max_ns, lag);
 	if (skip_to_key_) {
 		if (!h.keyframe) {
 			skipped_++;
@@ -852,6 +895,57 @@ bool LensBridgeSource::should_skip(const PacketHeader &h)
 		return true;
 	}
 	return false;
+}
+
+/**
+ * 읽는 법: "받기 대기"가 크면 이 스레드는 놀고 있다 → 밀리면 폰이나 USB 쪽.
+ * "받기 대기"가 0에 가깝고 디코딩·넘기기가 프레임 간격에 가까우면 PC 쪽.
+ */
+void LensBridgeSource::flush_sample(int64_t now_ns)
+{
+	Sample &v = sample_;
+	if (!cpu_usage_)
+		cpu_usage_ = os_cpu_usage_info_start();
+	if (v.start_ns && now_ns - v.start_ns < 5'000'000'000LL)
+		return;
+	const uint32_t total = obs_get_total_frames(), lagged = obs_get_lagged_frames();
+	if (v.start_ns && v.frames) {
+		const double sec = double(now_ns - v.start_ns) / 1e9;
+		const double ms = 1e6, n = double(v.frames), shown = double(std::max<int64_t>(1, v.frames - v.skipped));
+		char buf[512];
+		snprintf(buf, sizeof(buf),
+			 "[측정] 도착 %.1f fps, %.1f Mbps, 키프레임 %lld | 밀림 평균 %.0f 최대 %.0f ms | %s | 받기 대기 %.0f%% | "
+			 "디코딩 평균 %.1f 최대 %.1f ms | OBS로 넘기기 평균 %.1f 최대 %.1f ms | 도착 간격 최대 %.0f ms | "
+			 "버림 %lld | OBS 렌더링 %.1f ms, 놓침 %u/%u | OBS CPU %.0f%%",
+			 n / sec, double(v.bytes) * 8 / sec / 1e6, (long long)v.keyframes, double(v.lag_sum_ns) / n / ms,
+			 double(v.lag_max_ns) / ms, latency_text().c_str(), double(v.wait_ns) / 1e7 / sec,
+			 double(v.decode_ns) / shown / ms, double(v.decode_max_ns) / ms, double(v.output_ns) / shown / ms,
+			 double(v.output_max_ns) / ms, double(v.gap_max_ns) / ms, (long long)v.skipped,
+			 double(obs_get_average_frame_time_ns()) / ms, lagged - v.obs_lagged, total - v.obs_frames,
+			 os_cpu_usage_info_query(cpu_usage_));
+		diag_add(buf);
+	}
+	const int64_t last = v.last_arrival_ns;
+	v = Sample();
+	v.start_ns = now_ns;
+	v.last_arrival_ns = last;
+	v.obs_frames = total;
+	v.obs_lagged = lagged;
+}
+
+void LensBridgeSource::save_log()
+{
+	std::string text;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		const Settings &s = settings_;
+		char buf[512];
+		snprintf(buf, sizeof(buf), "설정: %dx%d@%d %s %d kbps, 안정화 %s, 색 %s %s, GPU 디코딩 %s, 폰 마이크 %s", s.width, s.height,
+			 s.fps, s.codec.c_str(), s.bitrate_kbps, s.stabilization.c_str(), s.color.c_str(), s.range.c_str(),
+			 s.hw_decode ? "켬" : "끔", s.phone_mic ? "켬" : "끔");
+		text = std::string(buf) + "\n상태: " + status_;
+	}
+	save_diag_log(text);
 }
 
 /**
@@ -1499,6 +1593,12 @@ static void add_tip(obs_property_t *p, const char *text)
 	obs_property_set_long_description(p, (std::string("<p>") + text + "</p>").c_str());
 }
 
+static bool save_log_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	static_cast<LensBridgeSource *>(data)->save_log();
+	return false;
+}
+
 static bool help_clicked(obs_properties_t *, obs_property_t *, void *)
 {
 	show_help_window();
@@ -1524,6 +1624,7 @@ obs_properties_t *LensBridgeSource::properties()
 				OBS_TEXT_INFO);
 
 	obs_properties_add_button2(props, "help", T("Help"), help_clicked, this);
+	obs_properties_add_button2(props, "save_log", T("SaveLog"), save_log_clicked, this);
 
 	// 초점·노출: 지금 상태를 글자로 보여 주고, 버튼에는 누르면 일어날 일을 적는다. 폰이 상태를 알려 올 때마다 다시 그린다.
 	const bool live = streaming_, locked = live && ae_af_locked_, point = focus_point_;

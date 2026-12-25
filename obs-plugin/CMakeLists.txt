@@ -65,6 +65,7 @@ if(LENSBRIDGE_BUILD_PLUGIN)
     src/plugin-main.cpp
     src/lensbridge-source.cpp
     src/help-window.cpp
+    src/diag-log.cpp
     src/decoder.cpp
     src/net.cpp
     src/adb.cpp)
@@ -73,7 +74,7 @@ if(LENSBRIDGE_BUILD_PLUGIN)
   target_compile_definitions(lensbridge PRIVATE LENSBRIDGE_VERSION="${LENSBRIDGE_VERSION_STRING}")
   target_link_libraries(lensbridge PRIVATE OBS::libobs lensbridge_ffmpeg Qt6::Widgets)
   if(WIN32)
-    target_link_libraries(lensbridge PRIVATE ws2_32)
+    target_link_libraries(lensbridge PRIVATE ws2_32 user32 advapi32)
     target_compile_definitions(lensbridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __STDC_CONSTANT_MACROS)
   endif()
   set_target_properties(lensbridge PROPERTIES PREFIX "")
