@@ -1,6 +1,7 @@
 // LensBridge OBS 소스: adb로 폰 앱에 연결해 HEVC/H.264 스트림을 받아 디코딩하고 비동기 비디오로 내보낸다.
 #include "adb.hpp"
 #include "decoder.hpp"
+#include "help-window.hpp"
 #include "lens_sync.hpp"
 #include "net.hpp"
 #include "protocol.hpp"
@@ -1384,36 +1385,17 @@ static bool focus_reset_clicked(obs_properties_t *, obs_property_t *, void *data
 	return false;
 }
 
-/** 설명이 있는 설정들. 설명은 "<이름>_help" 글자 항목에 들어 있다. */
-static const char *const kHelpFor[] = {"ae_af_lock", "camera_id",  "zoom",      "stabilization", "ois_with_eis", "color",
-				       "range",      "read_range", "phone_mic", "av_offset",     "hw_decode"};
-
-/** 설명 글자 항목을 추가한다. 보일지는 show_help_changed 가 정한다. */
-static void add_help(obs_properties_t *props, const char *name, const char *text)
+/** 설정 이름 옆 물음표에 마우스를 올리면 뜨는 설명. 전체 설명은 도움말 창에 있다. */
+static void add_tip(obs_property_t *p, const char *text)
 {
-	obs_property_t *help = obs_properties_add_text(props, (std::string(name) + "_help").c_str(), "", OBS_TEXT_INFO);
-	obs_property_set_long_description(help, text);
+	// 그냥 글자로 넘기면 말풍선이 줄바꿈 없이 화면을 가로지르는 한 줄로 뜬다. 문단 태그로 감싸면 Qt가 줄을 바꾼다.
+	obs_property_set_long_description(p, (std::string("<p>") + text + "</p>").c_str());
 }
 
-/**
- * "설정 설명 보기": 켜면 설정 아래에 설명을 글자로 보여 주고 물음표는 없앤다.
- * 끄면 설정 이름 옆에 OBS가 물음표를 그린다 (마우스를 올릴 때만 설명이 뜨고, 눌러도 반응이 없다).
- * 속성 창을 열 때도 OBS가 한 번 불러 준다.
- */
-static bool show_help_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+static bool help_clicked(obs_properties_t *, obs_property_t *, void *)
 {
-	const bool show = obs_data_get_bool(settings, "show_help");
-	for (const char *name : kHelpFor) {
-		obs_property_t *help = obs_properties_get(props, (std::string(name) + "_help").c_str());
-		obs_property_t *p = obs_properties_get(props, name);
-		if (!help || !p)
-			continue;
-		obs_property_set_visible(help, show);
-		// 그냥 글자로 넘기면 말풍선이 줄바꿈 없이 화면을 가로지르는 한 줄로 뜬다. 문단 태그로 감싸면 Qt가 줄을 바꾼다.
-		const std::string tip = std::string("<p>") + obs_property_long_description(help) + "</p>";
-		obs_property_set_long_description(p, show ? nullptr : tip.c_str());
-	}
-	return true;
+	show_help_window();
+	return false;
 }
 
 obs_properties_t *LensBridgeSource::properties()
@@ -1434,8 +1416,7 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_properties_add_text(props, "status_info", (std::string(T("Status")) + ": " + status).c_str(),
 				OBS_TEXT_INFO);
 
-	obs_property_t *show_help = obs_properties_add_bool(props, "show_help", T("ShowHelp"));
-	obs_property_set_modified_callback(show_help, show_help_changed);
+	obs_properties_add_button2(props, "help", T("Help"), help_clicked, this);
 
 	// 초점·노출: 지금 상태를 글자로 보여 주고, 버튼에는 누르면 일어날 일을 적는다. 폰이 상태를 알려 올 때마다 다시 그린다.
 	const bool live = streaming_, locked = live && ae_af_locked_, point = focus_point_;
@@ -1449,7 +1430,7 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_t *lock_btn = obs_properties_add_button2(props, "ae_af_lock", locked ? T("AeAfUnlock") : T("AeAfLock"),
 							      ae_af_lock_clicked, this);
 	obs_property_set_enabled(lock_btn, live);
-	add_help(props, "ae_af_lock", T("AeAfLock.Description"));
+	add_tip(lock_btn, T("AeAfLock.Description"));
 	obs_property_t *reset_btn = obs_properties_add_button2(props, "focus_reset", T("FocusReset"), focus_reset_clicked, this);
 	obs_property_set_enabled(reset_btn, live && (locked || point));
 
@@ -1538,11 +1519,11 @@ obs_properties_t *LensBridgeSource::properties()
 	}
 	if (!found_camera)
 		obs_property_list_add_string(cam, selected.c_str(), selected.c_str());
-	add_help(props, "camera_id", T("Camera.Description"));
+	add_tip(cam, T("Camera.Description"));
 
 	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.1);
 	obs_property_float_set_suffix(zoom, "x");
-	add_help(props, "zoom", zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
+	add_tip(zoom, zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
 
 	obs_property_t *res = obs_properties_add_list(props, "resolution", T("Resolution"), OBS_COMBO_TYPE_EDITABLE,
 						      OBS_COMBO_FORMAT_STRING);
@@ -1567,10 +1548,10 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_list_add_string(stab, T("Stabilization.Ois"), "ois");
 	obs_property_list_add_string(stab, T("Stabilization.Preview"), "preview");
 	obs_property_list_add_string(stab, T("Stabilization.Video"), "video");
-	add_help(props, "stabilization", T("Stabilization.Description"));
+	add_tip(stab, T("Stabilization.Description"));
 
-	obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
-	add_help(props, "ois_with_eis", T("OisWithEis.Description"));
+	obs_property_t *ois_eis = obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
+	add_tip(ois_eis, T("OisWithEis.Description"));
 
 	obs_property_t *color = obs_properties_add_list(props, "color", T("Color"), OBS_COMBO_TYPE_LIST,
 							OBS_COMBO_FORMAT_STRING);
@@ -1582,28 +1563,28 @@ obs_properties_t *LensBridgeSource::properties()
 		obs_property_list_item_disable(color, 1, !has_hlg && s.color != "hlg");
 		obs_property_list_item_disable(color, 2, !has_pq && s.color != "pq");
 	}
-	add_help(props, "color", T("Color.Description"));
+	add_tip(color, T("Color.Description"));
 
 	obs_property_t *range = obs_properties_add_list(props, "range", T("Range"), OBS_COMBO_TYPE_LIST,
 							OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(range, T("Range.Limited"), "limited");
 	obs_property_list_add_string(range, T("Range.Full"), "full");
-	add_help(props, "range", T("Range.Description"));
+	add_tip(range, T("Range.Description"));
 
 	obs_property_t *read_range = obs_properties_add_list(props, "read_range", T("ReadRange"), OBS_COMBO_TYPE_LIST,
 							     OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(read_range, T("ReadRange.Auto"), "auto");
 	obs_property_list_add_string(read_range, "Limited", "limited");
 	obs_property_list_add_string(read_range, "Full", "full");
-	add_help(props, "read_range", T("ReadRange.Description"));
+	add_tip(read_range, T("ReadRange.Description"));
 
-	obs_properties_add_bool(props, "phone_mic", T("PhoneMic"));
-	add_help(props, "phone_mic", T("PhoneMic.Description"));
+	obs_property_t *mic = obs_properties_add_bool(props, "phone_mic", T("PhoneMic"));
+	add_tip(mic, T("PhoneMic.Description"));
 	obs_property_t *av = obs_properties_add_int_slider(props, "av_offset", T("AvOffset"), -300, 300, 5);
 	obs_property_int_set_suffix(av, " ms");
-	add_help(props, "av_offset", T("AvOffset.Description"));
-	obs_properties_add_bool(props, "hw_decode", T("HwDecode"));
-	add_help(props, "hw_decode", T("HwDecode.Description"));
+	add_tip(av, T("AvOffset.Description"));
+	obs_property_t *hw = obs_properties_add_bool(props, "hw_decode", T("HwDecode"));
+	add_tip(hw, T("HwDecode.Description"));
 
 	obs_properties_add_path(props, "adb_path", T("AdbPath"), OBS_PATH_FILE, "adb (adb adb.exe)", nullptr);
 	obs_properties_add_int(props, "port", T("Port"), 1024, 65535, 1);
@@ -1662,7 +1643,6 @@ static void lb_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "hw_decode", true);
 	obs_data_set_default_bool(settings, "phone_mic", true);
 	obs_data_set_default_int(settings, "av_offset", 0);
-	obs_data_set_default_bool(settings, "show_help", false);
 }
 
 void lensbridge_register_source()

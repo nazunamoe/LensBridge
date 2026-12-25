@@ -58,16 +58,20 @@ if(LENSBRIDGE_BUILD_PLUGIN)
     target_link_libraries(lensbridge_ffmpeg INTERFACE PkgConfig::FFMPEG)
   endif()
 
+  # 도움말 창: OBS에 들어 있는 Qt를 그대로 쓴다 (Windows는 CMAKE_PREFIX_PATH 로 obs-deps 의 Qt6 지정)
+  find_package(Qt6 REQUIRED COMPONENTS Widgets)
+
   add_library(lensbridge MODULE
     src/plugin-main.cpp
     src/lensbridge-source.cpp
+    src/help-window.cpp
     src/decoder.cpp
     src/net.cpp
     src/adb.cpp)
   # 태그 배포 때는 CI가 태그 버전(예: 0.2.0)을 넘긴다. OBS 로그의 "plugin loaded (version …)" 에 찍힌다.
   set(LENSBRIDGE_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "플러그인 버전 문자열")
   target_compile_definitions(lensbridge PRIVATE LENSBRIDGE_VERSION="${LENSBRIDGE_VERSION_STRING}")
-  target_link_libraries(lensbridge PRIVATE OBS::libobs lensbridge_ffmpeg)
+  target_link_libraries(lensbridge PRIVATE OBS::libobs lensbridge_ffmpeg Qt6::Widgets)
   if(WIN32)
     target_link_libraries(lensbridge PRIVATE ws2_32)
     target_compile_definitions(lensbridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __STDC_CONSTANT_MACROS)

@@ -1,0 +1,61 @@
+<h2>LensBridge help</h2>
+
+<h3>Connecting</h3>
+<ul>
+<li>Turn on USB debugging on the phone, plug it into the PC and tap <b>Allow</b> on the phone.</li>
+<li>The phone app starts by itself. If it does not connect, open the app and press <b>Reconnect</b>.</li>
+<li>With several phones connected, pick one in the <b>Phone</b> list.</li>
+</ul>
+
+<h3>Camera / lens and zoom</h3>
+<ul>
+<li><b>Auto lens</b>: the phone switches between ultra-wide, main and tele by zoom ratio.</li>
+<li><b>Physical lens</b>: pins one lens; zoom is not available. If the phone refuses, it opens the auto lens instead.</li>
+<li>Lens and zoom changes made on the phone show up here after a second or two. The last change wins.</li>
+</ul>
+
+<h3>AE/AF (focus and exposure)</h3>
+<ul>
+<li><b>Lock AE/AF</b>: keeps focus and brightness as they are. Press again to unlock.</li>
+<li><b>Tap</b> the phone preview to focus and meter there; <b>long-press</b> to do that and lock.</li>
+<li><b>Auto focus / exposure</b>: clears the point and the lock.</li>
+</ul>
+
+<h3>Picture quality</h3>
+<ul>
+<li><b>Resolution, frame rate, bitrate</b>: change without reconnecting. The video may pause briefly.</li>
+<li><b>Codec</b>: H.264 is lighter on the PC; HEVC looks better at the same bitrate. Changing it reconnects.</li>
+<li><b>GPU decoding</b>: lowers CPU load and latency. Falls back to the CPU if unavailable.</li>
+</ul>
+
+<h3>Stabilization</h3>
+<ul>
+<li><b>Off</b>: for a tripod or gimbal.</li>
+<li><b>OIS only</b>: optical, no added latency.</li>
+<li><b>OIS + preview EIS</b>: adds low-latency electronic stabilization (Android 13+).</li>
+<li><b>OIS + video EIS</b>: strongest, but adds latency.</li>
+<li>Unsupported modes fall back one step automatically.</li>
+<li><b>Keep OIS on while EIS is active</b>: which is better depends on the phone, so compare both.</li>
+</ul>
+
+<h3>Color</h3>
+<ul>
+<li><b>Color space</b>: normally BT.709. HDR (HLG, PQ) switches the codec to HEVC. HDR is still experimental.</li>
+<li>To record in HDR, set OBS <b>Settings → Advanced</b> to color format P010 and color space Rec. 2100. Otherwise it is shown as SDR.</li>
+<li>If a color is picked in the phone app, the phone wins.</li>
+<li><b>Color range</b>: the range the phone sends. Normally Limited.</li>
+<li><b>Read color range as</b>: change it only if blacks look washed out or crushed.</li>
+</ul>
+
+<h3>Phone microphone</h3>
+<ul>
+<li>Sends the phone mic along with the video. Turn it off if you use a PC microphone.</li>
+<li>Audio is delayed automatically to match the video. If it is still off, use the fine-tune slider: + plays audio later, − earlier.</li>
+</ul>
+
+<h3>Troubleshooting</h3>
+<ul>
+<li>Phone not listed: check that the USB cable carries data and that the maker's USB driver is installed.</li>
+<li>Other programs that use adb, such as DroidCam, can drop the connection. Close them and reconnect.</li>
+<li>For details, search for "LensBridge" in OBS <b>Help → Log Files</b>.</li>
+</ul>
