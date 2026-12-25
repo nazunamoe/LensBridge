@@ -1,6 +1,8 @@
 // LensBridge OBS 소스: adb로 폰 앱에 연결해 HEVC/H.264 스트림을 받아 디코딩하고 비동기 비디오로 내보낸다.
 #include "adb.hpp"
 #include "decoder.hpp"
+#include "help-window.hpp"
+#include "lens_sync.hpp"
 #include "net.hpp"
 #include "protocol.hpp"
 
@@ -92,6 +94,13 @@ struct Settings {
 	bool hw_decode = true;
 	bool phone_mic = true;
 
+	void set_lens(const LensChoice &v)
+	{
+		camera_id = v.camera;
+		physical_id = v.physical;
+		zoom = v.zoom;
+	}
+
 	/** 연결(기기·포트·코덱·디코딩 방식)이 같으면 나머지는 다시 연결하지 않고 폰에서 바로 바꿀 수 있다. */
 	bool same_connection(const Settings &o) const
 	{
@@ -178,8 +187,7 @@ public:
 		if (s.serial.find(' ') != std::string::npos)
 			s.serial.resize(s.serial.find(' '));
 		s.port = int(obs_data_get_int(data, "port"));
-		split_camera_value(obs_data_get_string(data, "camera_id"), s.camera_id, s.physical_id);
-		s.zoom = obs_data_get_double(data, "zoom");
+		const LensChoice lens = read_lens(data);
 		if (!parse_resolution(obs_data_get_string(data, "resolution"), s.width, s.height)) {
 			s.width = 1920;
 			s.height = 1080;
@@ -205,12 +213,18 @@ public:
 		// 소리 미세 조정은 연결과 상관없이 바로 적용한다 (same_stream 비교에 넣지 않음)
 		av_offset_ms_ = int(obs_data_get_int(data, "av_offset"));
 		Settings old;
+		LensSync::Change changed;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old = settings_;
+			// 렌즈·줌은 폰에서도 바꾼다. OBS에서 바꾼 게 아니면 폰이 지금 쓰는 값을 그대로 둔다.
+			changed = lens_sync_.from_obs(lens);
+			s.set_lens(lens_sync_.now());
 			settings_ = s;
+			if (changed.lens || changed.zoom)
+				obs_lens_ms_ = now_ms();
 		}
-		const bool lens_changed = s.camera_id != old.camera_id || s.physical_id != old.physical_id;
+		const bool lens_changed = changed.lens;
 		if (!s.same_stream(old) && s.same_connection(old) && streaming_ && live_reconfig_) {
 			// 해상도·FPS·비트레이트·안정화·색: 연결을 끊지 않고 폰이 인코더만 새로 만든다 (약 0.3초)
 			ObsData cmd(obs_data_create());
@@ -229,6 +243,7 @@ public:
 			obs_data_set_string(cmd.d, "color", s.color.c_str());
 			obs_data_set_string(cmd.d, "range", s.range.c_str());
 			switch_until_ms_ = now_ms() + kSwitchStallMs;
+			lens_requested();
 			if (send_control(obs_data_get_json(cmd.d))) {
 				LB_LOG(LOG_INFO, "설정 바로 적용 (재연결 없음): %dx%d@%d, %d kbps, 안정화 %s", s.width, s.height,
 				       s.fps, s.bitrate_kbps, s.stabilization.c_str());
@@ -236,7 +251,7 @@ public:
 			}
 		}
 		if (s.same_stream(old)) {
-			if (!lens_changed && s.zoom == old.zoom)
+			if (!lens_changed && !changed.zoom)
 				return;
 			if (streaming_ && (!lens_changed || live_lens_)) {
 				ObsData cmd(obs_data_create());
@@ -246,8 +261,10 @@ public:
 					obs_data_set_string(cmd.d, "cameraId", s.camera_id.c_str());
 					obs_data_set_string(cmd.d, "physicalCameraId", s.physical_id.c_str());
 				}
-				if (lens_changed)
+				if (lens_changed) {
 					switch_until_ms_ = now_ms() + kSwitchStallMs; // 렌즈 전환 중에는 영상이 몇 초 끊길 수 있다
+					lens_requested();
+				}
 				if (send_control(obs_data_get_json(cmd.d)))
 					return;
 			}
@@ -260,8 +277,9 @@ public:
 	/** 초점·노출: 송출 중일 때만 폰에 보낸다 (버튼은 UI 스레드에서 불린다). */
 	void toggle_ae_af_lock()
 	{
+		// 버튼에 적힌 대로(고정 / 고정 해제) 동작하도록 바꿀 상태를 그대로 보낸다
 		if (streaming_)
-			send_control("{\"type\":\"setAeAfLock\",\"toggle\":true}");
+			send_control(std::string("{\"type\":\"setAeAfLock\",\"lock\":") + (ae_af_locked_ ? "false" : "true") + "}");
 	}
 
 	void reset_focus()
@@ -279,7 +297,43 @@ public:
 
 	obs_properties_t *properties();
 
+	/** 폰에서 바꾼 렌즈·줌을 OBS 설정에 적는다. OBS UI 스레드에서만 부른다 (속성 창과 같은 설정을 고치므로). */
+	void write_lens_to_settings()
+	{
+		ObsData data(obs_source_get_settings(source_));
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			lens_write_queued_ = false;
+			const LensChoice in_obs = read_lens(data.d);
+			// 방금 OBS에서 바꾼 값이 아직 update()로 안 넘어왔으면 덮어쓰지 않는다
+			if (!in_obs.same_lens(lens_sync_.shown()) || in_obs.zoom != lens_sync_.shown().zoom || !lens_sync_.stale())
+				return;
+			const LensChoice &now = lens_sync_.now();
+			obs_data_set_string(data.d, "camera_id",
+					    (now.physical.empty() ? now.camera : now.camera + "/" + now.physical).c_str());
+			obs_data_set_double(data.d, "zoom", now.zoom);
+			lens_sync_.written();
+		}
+		obs_source_update_properties(source_);
+	}
+
 private:
+	static LensChoice read_lens(obs_data_t *data)
+	{
+		LensChoice v;
+		split_camera_value(obs_data_get_string(data, "camera_id"), v.camera, v.physical);
+		v.zoom = obs_data_get_double(data, "zoom");
+		return v;
+	}
+
+	void lens_requested()
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		lens_sync_.requested();
+	}
+
+	void queue_lens_write();
+
 	void interrupt()
 	{
 		control_.shutdown();
@@ -334,6 +388,7 @@ private:
 		video_.close();
 		decoder_.close();
 		set_status(T("Status.Disconnected"));
+		obs_source_update_properties(source_);
 	}
 	void handle_control(const std::string &line);
 	void audio_main(uint64_t gen);
@@ -377,6 +432,12 @@ private:
 	std::string adb_checked_path_;
 	std::string app_checked_serial_;
 	std::atomic<bool> ae_af_locked_{false};
+	std::atomic<bool> focus_point_{false}; // 폰에서 탭한 지점에 맞춘 상태 (아니면 화면 전체 자동)
+	// 렌즈·줌: OBS와 폰 양쪽에서 바꾼다 (모두 mutex_)
+	LensSync lens_sync_;
+	int64_t obs_lens_ms_ = 0;   // OBS에서 마지막으로 바꾼 시각
+	int64_t phone_lens_ms_ = 0; // 폰이 마지막으로 알려 온 시각
+	bool lens_write_queued_ = false;
 	std::atomic<uint64_t> generation_{0};
 	std::atomic<bool> stopping_{false};
 	std::thread worker_;
@@ -535,6 +596,8 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	if (!connected)
 		app_checked_serial_.clear(); // 앱이 지워졌을 수도 있으니 다음에는 다시 확인
 	if (connected) {
+		ae_af_locked_ = false; // 폰은 새 송출을 자동 초점·노출로 시작한다
+		focus_point_ = false;
 		// start 요청
 		ObsData start(obs_data_create());
 		obs_data_set_string(start.d, "type", "start");
@@ -553,6 +616,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 		obs_data_set_string(start.d, "color", s.color.c_str());
 		obs_data_set_string(start.d, "range", s.range.c_str());
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
+		lens_requested();
 		send_control(obs_data_get_json(start.d));
 
 		last_pong_ms_ = now_ms();
@@ -624,7 +688,7 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 	}
 
 	// 정리
-	streaming_ = false;
+	const bool was_streaming = streaming_.exchange(false);
 	control_.shutdown();
 	video_.shutdown();
 	stop_audio();
@@ -644,8 +708,10 @@ bool LensBridgeSource::run_session(const Settings &s, uint64_t gen)
 			LB_LOG(LOG_INFO, "세션 종료: %s", end_reason_.empty() ? "알 수 없음" : end_reason_.c_str());
 		end_reason_.clear();
 	}
-	if (!ended_by_settings && !stopping_)
-		set_status(T("Status.Disconnected"));
+	if (!stopping_)
+		set_status(ended_by_settings ? T("Status.Reconnecting") : T("Status.Disconnected"));
+	if (was_streaming && !stopping_)
+		obs_source_update_properties(source_); // 열려 있는 속성 창의 상태 줄·AE/AF 버튼을 끊긴 상태로 바꾼다
 	return ended_by_settings;
 }
 
@@ -828,6 +894,7 @@ void LensBridgeSource::control_loop(uint64_t gen)
 		}
 		if (r == 1)
 			handle_control(line);
+		queue_lens_write();
 
 		const auto now = std::chrono::steady_clock::now();
 		if (now - last_ping > std::chrono::seconds(2)) {
@@ -845,6 +912,35 @@ void LensBridgeSource::control_loop(uint64_t gen)
 			break;
 		}
 	}
+}
+
+/**
+ * 폰에서 렌즈·줌을 바꿨으면 OBS 설정에도 적는다 (속성 창 슬라이더가 실제 값을 보여 주고, 장면에도 저장되게).
+ * 어느 쪽이든 조작 중일 때는 기다린다. 속성 창을 다시 그리므로 드래그 중에 하면 손에서 슬라이더가 사라진다.
+ */
+void LensBridgeSource::queue_lens_write()
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		const int64_t now = now_ms();
+		if (lens_write_queued_ || !lens_sync_.stale() || now - obs_lens_ms_ < 1500 || now - phone_lens_ms_ < 400)
+			return;
+		lens_write_queued_ = true;
+	}
+	// 실행될 때 소스가 이미 지워졌을 수 있으므로 약한 참조로 넘긴다
+	obs_queue_task(
+		OBS_TASK_UI,
+		[](void *param) {
+			auto *weak = static_cast<obs_weak_source_t *>(param);
+			obs_source_t *source = obs_weak_source_get_source(weak);
+			obs_weak_source_release(weak);
+			if (!source)
+				return;
+			if (auto *self = static_cast<LensBridgeSource *>(obs_obj_get_data(source)))
+				self->write_lens_to_settings();
+			obs_source_release(source);
+		},
+		obs_source_get_weak_source(source_), false);
 }
 
 void LensBridgeSource::handle_control(const std::string &line)
@@ -886,6 +982,10 @@ void LensBridgeSource::handle_control(const std::string &line)
 		LB_LOG(LOG_INFO, "%s", buf);
 		std::lock_guard<std::mutex> lock(mutex_);
 		lens_ = buf;
+		lens_sync_.from_phone(obs_data_get_string(msg.d, "cameraId"),
+				      obs_data_get_bool(msg.d, "fixed") ? active : "", obs_data_get_double(msg.d, "zoom"));
+		settings_.set_lens(lens_sync_.now()); // 다시 연결할 때도 폰에서 고른 렌즈·줌으로 시작한다
+		phone_lens_ms_ = now_ms();
 	} else if (type == "notice") {
 		// 폰이 스스로 복구 중일 수 있다 (멈춤 감지 → 카메라·인코더 재시작). 그동안은 영상이 끊겨도 기다린다.
 		switch_until_ms_ = now_ms() + kSwitchStallMs;
@@ -921,12 +1021,17 @@ void LensBridgeSource::handle_control(const std::string &line)
 			 T("Status.Thermal"), obs_data_get_int(msg.d, "thermal"), T("Status.Battery"),
 			 obs_data_get_int(msg.d, "battery"), obs_data_get_int(msg.d, "bitrateKbps"),
 			 obs_data_get_bool(msg.d, "throttled") ? " (발열로 낮춤)" : "", lens.empty() ? "" : " · ",
-			 lens.c_str(), ae_af_locked_ ? " · AE/AF 고정" : "", latency.empty() ? "" : " · ",
+			 lens.c_str(), ae_af_locked_ ? T("Status.AeAfLocked") : "", latency.empty() ? "" : " · ",
 			 latency.c_str());
 		set_status(buf);
 	} else if (type == "focus") {
-		ae_af_locked_ = obs_data_get_bool(msg.d, "locked");
-		if (obs_data_has_user_value(msg.d, "x"))
+		const bool locked = obs_data_get_bool(msg.d, "locked");
+		const bool point = obs_data_has_user_value(msg.d, "x");
+		const bool lock_changed = ae_af_locked_.exchange(locked) != locked;
+		const bool point_changed = focus_point_.exchange(point) != point;
+		if (lock_changed || point_changed)
+			obs_source_update_properties(source_); // 열려 있는 속성 창의 상태 줄·버튼 글자를 바꾼다
+		if (point)
 			LB_LOG(LOG_INFO, "초점·노출 지점 (%.2f, %.2f)%s", obs_data_get_double(msg.d, "x"),
 			       obs_data_get_double(msg.d, "y"), ae_af_locked_ ? ", AE/AF 고정" : "");
 		else
@@ -1062,8 +1167,10 @@ void LensBridgeSource::output_frame(const AVFrame *frame, int64_t pts_us)
 	note_latency(pts_us);
 
 	obs_source_output_video(source_, &out);
-	if (!streaming_.exchange(true))
+	if (!streaming_.exchange(true)) {
 		set_status(T("Status.Streaming"));
+		obs_source_update_properties(source_);
+	}
 }
 
 int64_t LensBridgeSource::video_timestamp(int64_t pts_us)
@@ -1278,6 +1385,19 @@ static bool focus_reset_clicked(obs_properties_t *, obs_property_t *, void *data
 	return false;
 }
 
+/** 설정 이름 옆 물음표에 마우스를 올리면 뜨는 설명. 전체 설명은 도움말 창에 있다. */
+static void add_tip(obs_property_t *p, const char *text)
+{
+	// 그냥 글자로 넘기면 말풍선이 줄바꿈 없이 화면을 가로지르는 한 줄로 뜬다. 문단 태그로 감싸면 Qt가 줄을 바꾼다.
+	obs_property_set_long_description(p, (std::string("<p>") + text + "</p>").c_str());
+}
+
+static bool help_clicked(obs_properties_t *, obs_property_t *, void *)
+{
+	show_help_window();
+	return false;
+}
+
 obs_properties_t *LensBridgeSource::properties()
 {
 	Settings s;
@@ -1295,6 +1415,24 @@ obs_properties_t *LensBridgeSource::properties()
 
 	obs_properties_add_text(props, "status_info", (std::string(T("Status")) + ": " + status).c_str(),
 				OBS_TEXT_INFO);
+
+	obs_properties_add_button2(props, "help", T("Help"), help_clicked, this);
+
+	// 초점·노출: 지금 상태를 글자로 보여 주고, 버튼에는 누르면 일어날 일을 적는다. 폰이 상태를 알려 올 때마다 다시 그린다.
+	const bool live = streaming_, locked = live && ae_af_locked_, point = focus_point_;
+	const char *focus_state = !live    ? T("AeAf.Offline")
+				  : locked ? T("AeAf.Locked")
+				  : point  ? T("AeAf.Point")
+					   : T("AeAf.Auto");
+	obs_property_t *focus_info = obs_properties_add_text(
+		props, "ae_af_info", (std::string(T("AeAf")) + ": " + focus_state).c_str(), OBS_TEXT_INFO);
+	obs_property_text_set_info_word_wrap(focus_info, false); // 글자 길이에 따라 줄 높이가 달라져 버튼이 움직이지 않게
+	obs_property_t *lock_btn = obs_properties_add_button2(props, "ae_af_lock", locked ? T("AeAfUnlock") : T("AeAfLock"),
+							      ae_af_lock_clicked, this);
+	obs_property_set_enabled(lock_btn, live);
+	add_tip(lock_btn, T("AeAfLock.Description"));
+	obs_property_t *reset_btn = obs_properties_add_button2(props, "focus_reset", T("FocusReset"), focus_reset_clicked, this);
+	obs_property_set_enabled(reset_btn, live && (locked || point));
 
 	obs_property_t *dev = obs_properties_add_list(props, "serial", T("Device"), OBS_COMBO_TYPE_LIST,
 						      OBS_COMBO_FORMAT_STRING);
@@ -1381,11 +1519,11 @@ obs_properties_t *LensBridgeSource::properties()
 	}
 	if (!found_camera)
 		obs_property_list_add_string(cam, selected.c_str(), selected.c_str());
-	obs_property_set_long_description(cam, T("Camera.Description"));
+	add_tip(cam, T("Camera.Description"));
 
 	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom", T("Zoom"), zoom_min, zoom_max, 0.1);
 	obs_property_float_set_suffix(zoom, "x");
-	obs_property_set_long_description(zoom, zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
+	add_tip(zoom, zoom_known ? T("Zoom.Description") : T("Zoom.DescriptionUnknown"));
 
 	obs_property_t *res = obs_properties_add_list(props, "resolution", T("Resolution"), OBS_COMBO_TYPE_EDITABLE,
 						      OBS_COMBO_FORMAT_STRING);
@@ -1410,10 +1548,10 @@ obs_properties_t *LensBridgeSource::properties()
 	obs_property_list_add_string(stab, T("Stabilization.Ois"), "ois");
 	obs_property_list_add_string(stab, T("Stabilization.Preview"), "preview");
 	obs_property_list_add_string(stab, T("Stabilization.Video"), "video");
-	obs_property_set_long_description(stab, T("Stabilization.Description"));
+	add_tip(stab, T("Stabilization.Description"));
 
 	obs_property_t *ois_eis = obs_properties_add_bool(props, "ois_with_eis", T("OisWithEis"));
-	obs_property_set_long_description(ois_eis, T("OisWithEis.Description"));
+	add_tip(ois_eis, T("OisWithEis.Description"));
 
 	obs_property_t *color = obs_properties_add_list(props, "color", T("Color"), OBS_COMBO_TYPE_LIST,
 							OBS_COMBO_FORMAT_STRING);
@@ -1425,34 +1563,31 @@ obs_properties_t *LensBridgeSource::properties()
 		obs_property_list_item_disable(color, 1, !has_hlg && s.color != "hlg");
 		obs_property_list_item_disable(color, 2, !has_pq && s.color != "pq");
 	}
-	obs_property_set_long_description(color, T("Color.Description"));
+	add_tip(color, T("Color.Description"));
 
 	obs_property_t *range = obs_properties_add_list(props, "range", T("Range"), OBS_COMBO_TYPE_LIST,
 							OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(range, T("Range.Limited"), "limited");
 	obs_property_list_add_string(range, T("Range.Full"), "full");
-	obs_property_set_long_description(range, T("Range.Description"));
+	add_tip(range, T("Range.Description"));
 
 	obs_property_t *read_range = obs_properties_add_list(props, "read_range", T("ReadRange"), OBS_COMBO_TYPE_LIST,
 							     OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(read_range, T("ReadRange.Auto"), "auto");
 	obs_property_list_add_string(read_range, "Limited", "limited");
 	obs_property_list_add_string(read_range, "Full", "full");
-	obs_property_set_long_description(read_range, T("ReadRange.Description"));
+	add_tip(read_range, T("ReadRange.Description"));
 
 	obs_property_t *mic = obs_properties_add_bool(props, "phone_mic", T("PhoneMic"));
-	obs_property_set_long_description(mic, T("PhoneMic.Description"));
+	add_tip(mic, T("PhoneMic.Description"));
 	obs_property_t *av = obs_properties_add_int_slider(props, "av_offset", T("AvOffset"), -300, 300, 5);
 	obs_property_int_set_suffix(av, " ms");
-	obs_property_set_long_description(av, T("AvOffset.Description"));
+	add_tip(av, T("AvOffset.Description"));
 	obs_property_t *hw = obs_properties_add_bool(props, "hw_decode", T("HwDecode"));
-	obs_property_set_long_description(hw, T("HwDecode.Description"));
+	add_tip(hw, T("HwDecode.Description"));
 
 	obs_properties_add_path(props, "adb_path", T("AdbPath"), OBS_PATH_FILE, "adb (adb adb.exe)", nullptr);
 	obs_properties_add_int(props, "port", T("Port"), 1024, 65535, 1);
-	obs_property_t *lock_btn = obs_properties_add_button2(props, "ae_af_lock", T("AeAfLock"), ae_af_lock_clicked, this);
-	obs_property_set_long_description(lock_btn, T("AeAfLock.Description"));
-	obs_properties_add_button2(props, "focus_reset", T("FocusReset"), focus_reset_clicked, this);
 	obs_properties_add_button2(props, "reconnect", T("Reconnect"), reconnect_clicked, this);
 	return props;
 }

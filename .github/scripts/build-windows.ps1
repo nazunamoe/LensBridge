@@ -72,6 +72,20 @@ foreach ($f in 'include\libavcodec\avcodec.h', 'lib\avcodec.lib', 'lib\avutil.li
 }
 EndStep
 
+# ---------------------------------------------------------------- 2-1. Qt6 (도움말 창) — 실행 시 OBS에 들어 있는 Qt DLL을 쓴다
+$qtSpec = ($presets.configurePresets | Where-Object { $_.name -eq 'dependencies' }).vendor.'obsproject.com/obs-studio'.dependencies.qt6
+$qtVersion = $qtSpec.version
+Step "Qt6 $qtVersion"
+$qtName = "windows-deps-qt6-$qtVersion-x64.zip"
+gh release download $qtVersion -R obsproject/obs-deps -p $qtName -D $work --clobber
+if ($LASTEXITCODE -ne 0) { throw 'Qt6 다운로드 실패' }
+$qtZip = Join-Path $work $qtName
+$actual = (Get-FileHash $qtZip -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $qtSpec.hashes.'windows-x64') { throw "Qt6 해시 불일치: $actual" }
+$qtDir = Join-Path $work 'qt6'
+Expand-Archive $qtZip $qtDir
+EndStep
+
 # ---------------------------------------------------------------- 3. OBS 배포판 → obs.lib
 Step "OBS $ObsVersion 배포판에서 obs.lib 생성"
 $obsZipDir = Join-Path $work 'obs-release'
@@ -125,6 +139,7 @@ cmake -S obs-plugin -B $build -A x64 `
     "-DLIBOBS_LIB=$work/obs.lib" `
     "-DLENSBRIDGE_EXTRA_INCLUDE=$gen" `
     "-DFFMPEG_ROOT=$depsDir" `
+    "-DCMAKE_PREFIX_PATH=$qtDir" `
     "-DLENSBRIDGE_VERSION_STRING=$appVersion"
 if ($LASTEXITCODE -ne 0) { throw 'cmake 구성 실패' }
 cmake --build $build --config RelWithDebInfo --parallel
@@ -168,7 +183,7 @@ New-Item -ItemType Directory -Force $binOut, (Join-Path $dataOut 'adb') | Out-Nu
 Copy-Item $pluginDll $binOut
 $pdb = Join-Path $build 'RelWithDebInfo\lensbridge.pdb'
 if (Test-Path $pdb) { Copy-Item $pdb $binOut }
-Copy-Item -Recurse obs-plugin\data\locale $dataOut
+Copy-Item -Recurse obs-plugin\data\locale, obs-plugin\data\help $dataOut
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt', 'source.properties') {
     $src = Join-Path $pt $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $dataOut 'adb') }

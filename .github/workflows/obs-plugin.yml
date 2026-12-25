@@ -83,7 +83,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libobs-dev libavcodec-dev libavutil-dev pkg-config ninja-build
+            libobs-dev libavcodec-dev libavutil-dev qt6-base-dev libgl-dev pkg-config ninja-build
 
       - name: 빌드
         run: |

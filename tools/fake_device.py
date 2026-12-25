@@ -4,6 +4,11 @@
 TCP 포트에서 폰 앱과 같은 프로토콜로 응답한다 (영상 바이트는 진짜 HEVC가 아닌 더미).
   python tools/fake_device.py --port 27183 &
   python tools/lb_receive.py --no-adb --seconds 3 -o /tmp/fake.bin
+
+진짜 OBS에 붙여 볼 때 (영상이 디코딩돼야 "스트리밍 중"이 된다):
+  ffmpeg -f lavfi -i testsrc2=s=1280x720:r=30 -t 4 -c:v libx264 -bf 0 -g 30 -x264-params aud=1 -bsf:v h264_mp4toannexb a.h264
+  python tools/fake_device.py --h264 a.h264 --stdin
+--stdin: 폰에서 조작한 것처럼 한 줄씩 입력한다.  zoom 2.5 | lens 0/3 | lens 1 | lock | unlock | auto
 """
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ import math
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -62,6 +68,24 @@ class Device:
         self.logs_live = False
         self.focus: dict = {}
         self.locked = False
+        self.zoom = 1.0
+        self.frames: list[bytes] = []  # --h264: 액세스 유닛별 H.264 (비면 더미)
+
+    def user(self, line: str) -> None:
+        """폰 화면에서 조작한 것처럼 렌즈·줌·고정을 바꾼다."""
+        cmd, _, arg = line.strip().partition(" ")
+        if cmd == "zoom":
+            self.send_lens(float(arg))
+        elif cmd == "lens":
+            camera, _, physical = arg.partition("/")
+            self.config = {**(self.config or {}), "cameraId": camera}
+            self.fixed = physical or None
+            self.send_lens(1.0)
+        elif cmd in ("lock", "unlock", "auto"):
+            self.locked = cmd == "lock"
+            if cmd == "auto":
+                self.focus = {}
+            self.send_control({"type": "focus", "locked": self.locked, **self.focus})
 
     def log(self, text: str) -> None:
         """폰 앱의 DiagLog 흉내: 줄 번호를 붙여 두고, getLogs 뒤로는 바로 보낸다."""
@@ -72,12 +96,16 @@ class Device:
 
     def send_lens(self, zoom: float) -> None:
         """논리 카메라 흉내: 0.6~1 미만은 광각(2), 1~3 미만은 메인(0의 기본), 3 이상은 망원(3)."""
+        camera = (self.config or {}).get("cameraId", "0")
         if self.fixed:
-            self.send_control({"type": "lens", "activePhysicalId": self.fixed, "fixed": True, "zoom": 1.0})
+            self.zoom = 1.0
+            self.send_control({"type": "lens", "activePhysicalId": self.fixed, "fixed": True, "zoom": 1.0,
+                               "cameraId": camera})
             return
         zoom = max(0.6, min(10.0, zoom))
         active = "2" if zoom < 1.0 else ("3" if zoom >= 3.0 else "4")
-        self.send_control({"type": "lens", "activePhysicalId": active, "fixed": False, "zoom": zoom})
+        self.zoom = zoom
+        self.send_control({"type": "lens", "activePhysicalId": active, "fixed": False, "zoom": zoom, "cameraId": camera})
 
     def send_control(self, obj: dict) -> None:
         with self.lock:
@@ -110,6 +138,8 @@ class Device:
                     self.logs_live = True
                 elif t == "start":
                     self.config = msg
+                    self.focus, self.locked = {}, False  # 실제 앱처럼 새 송출은 자동 초점·노출로 시작
+                    print(f"start camera={msg.get('cameraId')}/{msg.get('physicalCameraId') or ''} zoom={msg.get('zoom')}", flush=True)
                     stab = msg.get("stabilization", "preview")
                     cam = next((c for c in CAPS["cameras"] if c["id"] == msg.get("cameraId")), CAPS["cameras"][0])
                     vs = cam["videoStabilization"]
@@ -125,6 +155,8 @@ class Device:
                     self.streaming.set()
                 elif t == "reconfigure" and self.config:
                     self.config.update(msg)
+                    print(f"reconfigure color={msg.get('color')} {msg.get('width')}x{msg.get('height')} "
+                          f"camera={msg.get('cameraId')}/{msg.get('physicalCameraId') or ''} zoom={msg.get('zoom')}", flush=True)
                     applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "color", "range", "stabilization")}
                     self.log(f"설정 바로 적용: {applied}")
                     self.send_control({"type": "started", "applied": applied})
@@ -141,6 +173,7 @@ class Device:
                     else:
                         self.send_lens(float(msg.get("zoom", 1.0)))
                 elif t in ("setFocus", "setAeAfLock", "resetFocus"):
+                    print(json.dumps(msg), flush=True)
                     if t == "setFocus":
                         self.focus = {"x": msg.get("x", 0.5), "y": msg.get("y", 0.5)}
                         self.locked = bool(msg.get("lock"))
@@ -165,6 +198,7 @@ class Device:
 
     def stream_loop(self) -> None:
         frame = 0
+        last_video = None
         while True:
             self.streaming.wait()
             fps = (self.config or {}).get("fps", 30)
@@ -172,7 +206,19 @@ class Device:
                 video, meta = self.video, self.meta
             # 센서가 찍은 시각 = 보내는 시각보다 40 ms 전 (인코딩 지연 흉내) → 지연 측정 시험용
             pts = time.monotonic_ns() // 1000 - FAKE_ENCODE_LATENCY_US
-            if video:
+            if video and video is not last_video:
+                frame = 0  # 새 연결은 키프레임부터
+            last_video = video
+            if video and self.frames:
+                try:
+                    au = self.frames[frame % len(self.frames)]
+                    key = b"\0\0\1\x65" in au or b"\0\0\1\x25" in au  # IDR
+                    video.sendall(HEADER.pack(pts | (FLAG_KEYFRAME if key else 0), len(au)) + au)
+                except OSError:
+                    with self.lock:
+                        if video is self.video:
+                            self.video = None
+            elif video:
                 try:
                     if frame % fps == 0:
                         cfg = b"\x00\x00\x00\x01\x40\x01fakeVPS\x00\x00\x00\x01\x42\x01fakeSPS"
@@ -241,8 +287,16 @@ class Device:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=27183)
+    p.add_argument("--h264", help="더미 대신 보낼 Annex B H.264 파일 (AUD 포함, B프레임 없음)")
+    p.add_argument("--stdin", action="store_true", help="표준 입력으로 폰 쪽 조작을 받는다")
     args = p.parse_args()
     dev = Device()
+    if args.h264:
+        with open(args.h264, "rb") as f:
+            aud = b"\0\0\0\1\x09"
+            dev.frames = [aud + au for au in f.read().split(aud) if au]
+    if args.stdin:
+        threading.Thread(target=lambda: [dev.user(l) for l in sys.stdin], daemon=True).start()
     threading.Thread(target=dev.stream_loop, daemon=True).start()
     srv = socket.create_server(("127.0.0.1", args.port), reuse_port=False)
     print(f"fake LensBridge device on 127.0.0.1:{args.port}", flush=True)
