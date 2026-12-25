@@ -1847,7 +1847,11 @@ obs_properties_t *LensBridgeSource::properties()
 		obs_property_list_add_string(res, r, r);
 
 	obs_property_t *fps = obs_properties_add_list(props, "fps", T("FPS"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	for (int f : {24, 30, 60})
+	std::vector<int> rates{24, 30, 60};
+	if (s.fps > 0 && std::find(rates.begin(), rates.end(), s.fps) == rates.end())
+		rates.push_back(s.fps); // 폰에서 고른 값
+	std::sort(rates.begin(), rates.end());
+	for (int f : rates)
 		obs_property_list_add_int(fps, std::to_string(f).c_str(), f);
 
 	obs_property_t *codec = obs_properties_add_list(props, "codec", T("Codec"), OBS_COMBO_TYPE_LIST,

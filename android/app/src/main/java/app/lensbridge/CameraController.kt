@@ -578,7 +578,7 @@ class CameraController(
                     else awbLockPendingMs = SystemClock.elapsedRealtime()
                 }
             }
-            if (guard.active) guard.rebaseExposure() // 밝기를 바꾸면 새 밝기에서 다시 붙잡는다
+            if (guard.active) guard.rebaseExposure(SystemClock.elapsedRealtime()) // 밝기를 바꾸면 새 밝기에서 다시 붙잡는다
             if (old.manual && !value.manual && wantLock) {
                 // 자동 노출로 돌아가면 먼저 노출을 맞춘 뒤 다시 고정한다
                 aeLocked = false
@@ -769,6 +769,8 @@ class CameraController(
             // 논리 카메라가 지금 어느 물리 렌즈로 찍고 있는지 (줌에 따라 바뀜)
             val active = fixedPhysicalId ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (active != lastActivePhysical || lastZoom.isNaN() || abs(zoom - lastZoom) > 0.01f) {
+                // 렌즈가 바뀌면 같은 밝기라도 ISO·셔터가 달라진다
+                if (active != lastActivePhysical && guard.active) guard.rebaseExposure(SystemClock.elapsedRealtime())
                 lastActivePhysical = active
                 lastZoom = zoom
                 listener.onLensChanged(

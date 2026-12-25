@@ -32,8 +32,8 @@ class LockGuard {
     var distance: Float? = null
         private set
 
-    private var sinceMs = 0L
     private var focusSinceMs = 0L
+    private var exposureAfterMs = 0L // 이때부터 노출을 본다
     private var base: Exposure? = null
     private var aeDrift = 0
     private var afDrift = 0
@@ -41,12 +41,13 @@ class LockGuard {
     fun begin(nowMs: Long) {
         end()
         active = true
-        sinceMs = nowMs
         focusSinceMs = nowMs
+        exposureAfterMs = nowMs
     }
 
-    /** 고정한 채로 밝기(EV) 등을 바꿨다: 노출만 새 값에서 다시 붙잡는다. */
-    fun rebaseExposure() {
+    /** 고정한 채로 밝기(EV)나 렌즈가 바뀌었다: 새 노출이 자리 잡으면 그 값에서 다시 본다. */
+    fun rebaseExposure(nowMs: Long) {
+        exposureAfterMs = nowMs + EXPOSURE_SETTLE_MS
         frozen = null
         base = null
         aeDrift = 0
@@ -54,7 +55,7 @@ class LockGuard {
 
     fun end() {
         active = false
-        rebaseExposure()
+        rebaseExposure(0)
         focus = Focus.TRIGGER
         distance = null
         afDrift = 0
@@ -69,7 +70,7 @@ class LockGuard {
     fun onResult(nowMs: Long, exposure: Exposure?, canFreeze: Boolean, afLocked: Boolean?, lensDistance: Float?): Boolean {
         if (!active) return false
         var changed = false
-        if (exposure != null && frozen == null && exposure.amount > 0) {
+        if (nowMs >= exposureAfterMs && exposure != null && frozen == null && exposure.amount > 0) {
             val b = base
             if (b == null) {
                 base = exposure
@@ -104,6 +105,7 @@ class LockGuard {
 
     companion object {
         private const val DRIFT_FRAMES = 5
+        private const val EXPOSURE_SETTLE_MS = 800L
         private const val FOCUS_SETTLE_MS = 700L
     }
 }

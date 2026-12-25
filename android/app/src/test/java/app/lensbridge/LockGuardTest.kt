@@ -24,8 +24,11 @@ class LockGuardTest {
         assertFalse(g.onResult(0, e(100), true, null, null))
         assertTrue((1..10).any { g.onResult(it * 33L, e(100 + it * 40), true, null, null) })
         assertEquals(e(100), g.frozen)
-        g.rebaseExposure()
+        // 고정 중에 밝기를 바꾸면 노출이 옮겨 가는 동안은 기다린다
+        g.rebaseExposure(1000)
         assertNull(g.frozen)
+        assertFalse((0..20).any { g.onResult(1000 + it * 33L, e(100 + it * 10), true, null, null) })
+        assertFalse((0..20).any { g.onResult(1900 + it * 33L, e(300), true, null, null) })
         // 값을 직접 지정할 수 없는 카메라에서는 그대로 둔다
         val no = LockGuard().apply { begin(0) }
         assertFalse((0..30).any { no.onResult(it * 33L, e(100 + it * 40), false, null, null) })
