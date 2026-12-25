@@ -87,6 +87,9 @@ class Device:
             self.config = {**(self.config or {}), "cameraId": camera}
             self.fixed = physical or None
             self.send_lens(1.0)
+        elif cmd == "video":  # 예: video {"bitrateKbps": 15000}
+            self.config = {**(self.config or {}), **json.loads(arg)}
+            self.send_video()
         elif cmd == "set":  # 예: set {"wb": "daylight", "ev": 1}
             self.set_controls(json.loads(arg))
         elif cmd in ("lock", "unlock", "auto"):
@@ -94,6 +97,11 @@ class Device:
             if cmd == "auto":
                 self.focus = {}
             self.send_control({"type": "focus", "locked": self.locked, **self.focus})
+
+    def send_video(self) -> None:
+        c = self.config or {}
+        self.send_control({"type": "video", **{k: c.get(k) or d for k, d in
+                           (("width", 1920), ("height", 1080), ("fps", 30), ("bitrateKbps", 30000))}})
 
     def set_controls(self, msg: dict) -> None:
         """폰 앱의 changeControls 흉내: 수동만 켜면 자동 노출이 쓰던 값(1/120, ISO 160)에서 시작한다."""
@@ -174,7 +182,7 @@ class Device:
                     self.streaming.set()
                 elif t == "reconfigure" and self.config:
                     self.config.update(msg)
-                    print(f"reconfigure color={msg.get('color')} {msg.get('width')}x{msg.get('height')} "
+                    print(f"reconfigure color={msg.get('color')} {msg.get('width')}x{msg.get('height')}@{msg.get('fps')} {msg.get('bitrateKbps')}kbps "
                           f"camera={msg.get('cameraId')}/{msg.get('physicalCameraId') or ''} zoom={msg.get('zoom')}", flush=True)
                     applied = {k: msg.get(k) for k in ("cameraId", "width", "height", "fps", "codec", "bitrateKbps", "hdr", "color", "range", "stabilization")}
                     self.log(f"설정 바로 적용: {applied}")

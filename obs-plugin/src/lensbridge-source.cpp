@@ -7,6 +7,7 @@
 #include "lens_sync.hpp"
 #include "net.hpp"
 #include "protocol.hpp"
+#include "video_sync.hpp"
 
 #include <obs-module.h>
 #include <media-io/video-io.h>
@@ -104,6 +105,14 @@ struct Settings {
 		zoom = v.zoom;
 	}
 
+	void set_video(const VideoChoice &v)
+	{
+		width = v.width;
+		height = v.height;
+		fps = v.fps;
+		bitrate_kbps = v.kbps;
+	}
+
 	/** 연결(기기·포트·코덱·디코딩 방식)이 같으면 나머지는 다시 연결하지 않고 폰에서 바로 바꿀 수 있다. */
 	bool same_connection(const Settings &o) const
 	{
@@ -194,13 +203,8 @@ public:
 		s.port = int(obs_data_get_int(data, "port"));
 		const LensChoice lens = read_lens(data);
 		const ImageControls controls = read_controls(data);
-		if (!parse_resolution(obs_data_get_string(data, "resolution"), s.width, s.height)) {
-			s.width = 1920;
-			s.height = 1080;
-		}
-		s.fps = int(obs_data_get_int(data, "fps"));
+		const VideoChoice video = read_video(data);
 		s.codec = obs_data_get_string(data, "codec");
-		s.bitrate_kbps = int(obs_data_get_int(data, "bitrate"));
 		s.stabilization = obs_data_get_string(data, "stabilization");
 		s.ois_with_eis = obs_data_get_bool(data, "ois_with_eis");
 		s.color = obs_data_get_string(data, "color");
@@ -227,11 +231,13 @@ public:
 			// 렌즈·줌은 폰에서도 바꾼다. OBS에서 바꾼 게 아니면 폰이 지금 쓰는 값을 그대로 둔다.
 			changed = lens_sync_.from_obs(lens);
 			s.set_lens(lens_sync_.now());
+			const bool video_changed = video_sync_.from_obs(video);
+			s.set_video(video_sync_.now());
 			settings_ = s;
 			const ControlsSync::Change adjusted = controls_sync_.from_obs(controls);
 			if (adjusted.any())
 				controls_cmd = controls_json(controls_sync_.now(), adjusted);
-			if (changed.lens || changed.zoom || adjusted.any())
+			if (changed.lens || changed.zoom || adjusted.any() || video_changed)
 				obs_lens_ms_ = now_ms();
 		}
 		// 화면 조정은 연결·렌즈와 상관없이 바로 적용된다. 연결 전이면 start에 실려 간다.
@@ -328,8 +334,15 @@ public:
 			const LensChoice in_obs = read_lens(data.d);
 			const ImageControls adjusted = read_controls(data.d);
 			if (!in_obs.same_lens(lens_sync_.shown()) || in_obs.zoom != lens_sync_.shown().zoom ||
-			    !(adjusted == controls_sync_.shown()) || (!lens_sync_.stale() && !controls_sync_.stale()))
+			    !(adjusted == controls_sync_.shown()) || !(read_video(data.d) == video_sync_.shown()) ||
+			    (!lens_sync_.stale() && !controls_sync_.stale() && !video_sync_.stale()))
 				return;
+			const VideoChoice &v = video_sync_.now();
+			obs_data_set_string(data.d, "resolution",
+					    (std::to_string(v.width) + "x" + std::to_string(v.height)).c_str());
+			obs_data_set_int(data.d, "fps", v.fps);
+			obs_data_set_int(data.d, "bitrate", v.kbps);
+			video_sync_.written();
 			const LensChoice &now = lens_sync_.now();
 			obs_data_set_string(data.d, "camera_id",
 					    (now.physical.empty() ? now.camera : now.camera + "/" + now.physical).c_str());
@@ -352,6 +365,18 @@ private:
 		LensChoice v;
 		split_camera_value(obs_data_get_string(data, "camera_id"), v.camera, v.physical);
 		v.zoom = obs_data_get_double(data, "zoom");
+		return v;
+	}
+
+	static VideoChoice read_video(obs_data_t *data)
+	{
+		VideoChoice v;
+		if (!parse_resolution(obs_data_get_string(data, "resolution"), v.width, v.height)) {
+			v.width = 1920;
+			v.height = 1080;
+		}
+		v.fps = int(obs_data_get_int(data, "fps"));
+		v.kbps = int(obs_data_get_int(data, "bitrate"));
 		return v;
 	}
 
@@ -502,6 +527,7 @@ private:
 	int64_t obs_lens_ms_ = 0;   // OBS에서 마지막으로 바꾼 시각
 	int64_t phone_lens_ms_ = 0; // 폰이 마지막으로 알려 온 시각
 	bool lens_write_queued_ = false;
+	VideoSync video_sync_;                      // 해상도·FPS·비트레이트 (mutex_)
 	ControlsSync controls_sync_;                // 화이트밸런스·밝기·수동 노출 (mutex_)
 	std::atomic<bool> controls_supported_{false}; // 폰 앱이 setControls를 이해함 (capabilities.imageControls)
 	std::atomic<bool> controls_ready_{false};     // start를 보낸 뒤: 바뀐 값을 바로 보내도 된다
@@ -1089,7 +1115,7 @@ void LensBridgeSource::queue_lens_write()
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		const int64_t now = now_ms();
-		if (lens_write_queued_ || (!lens_sync_.stale() && !controls_sync_.stale()) || now - obs_lens_ms_ < 1500 || now - phone_lens_ms_ < 400)
+		if (lens_write_queued_ || (!lens_sync_.stale() && !controls_sync_.stale() && !video_sync_.stale()) || now - obs_lens_ms_ < 1500 || now - phone_lens_ms_ < 400)
 			return;
 		lens_write_queued_ = true;
 	}
@@ -1202,6 +1228,19 @@ void LensBridgeSource::handle_control(const std::string &line)
 			       obs_data_get_double(msg.d, "y"), ae_af_locked_ ? ", AE/AF 고정" : "");
 		else
 			LB_LOG(LOG_INFO, "초점·노출 자동%s", ae_af_locked_ ? ", AE/AF 고정" : "");
+	} else if (type == "video") {
+		VideoChoice v;
+		v.width = int(obs_data_get_int(msg.d, "width"));
+		v.height = int(obs_data_get_int(msg.d, "height"));
+		v.fps = int(obs_data_get_int(msg.d, "fps"));
+		v.kbps = int(obs_data_get_int(msg.d, "bitrateKbps"));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (v.valid() && !(v == video_sync_.now())) {
+			LB_LOG(LOG_INFO, "폰에서 바꿈: %dx%d@%d, %d kbps", v.width, v.height, v.fps, v.kbps);
+			video_sync_.from_phone(v);
+			settings_.set_video(v); // 다른 설정을 바꾸거나 다시 연결할 때 이 값을 보낸다
+			phone_lens_ms_ = now_ms();
+		}
 	} else if (type == "controls") {
 		{
 			ImageControls c;

@@ -112,6 +112,7 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 {"type":"logs","epoch":1734650000000,"lines":[{"seq":43,"line":"LB.Session: 송출 시작 요청 ..."}]}
 {"type":"log","epoch":1734650000000,"seq":44,"line":"LB.Camera: 카메라 0 열림 (210ms)"}
 {"type":"focus","locked":true,"x":0.5,"y":0.4}
+{"type":"video","width":1920,"height":1080,"fps":30,"bitrateKbps":15000}
 {"type":"controls","wb":"auto","ev":0.0,"manual":false,"iso":400,"shutter":60,"torch":false}
 ```
 
@@ -122,6 +123,9 @@ PTS는 덩어리 첫 샘플의 녹음 시각으로, 영상과 같은 시계다 (
 
 렌즈·줌은 PC와 폰 양쪽에서 바꿀 수 있고 마지막에 바꾼 쪽이 이긴다. PC는 `lens` 로 받은 값을 기억해 두었다가
 `reconfigure` 와 다시 연결할 때의 `start` 에 그대로 넣는다 (OBS에서 렌즈·줌을 직접 바꿨을 때만 OBS 값을 보낸다).
+
+`video`: 지금 해상도·FPS와 사용자가 정한 비트레이트(발열로 낮추기 전 값). `started` 뒤와 비트레이트가 바뀔 때마다 온다.
+PC는 렌즈·줌처럼 기억해 두고 `reconfigure`·`start` 에 넣는다.
 
 화면 조정 (`capabilities.imageControls` 가 true일 때):
 - `wb`: `auto` | `lock`(자동으로 맞춘 지금 색을 붙잡음, AWB_LOCK) | `incandescent` | `fluorescent` | `daylight` | `cloudy`.

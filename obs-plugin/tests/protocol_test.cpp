@@ -2,6 +2,7 @@
 #include "../src/adb.hpp"
 #include "../src/controls_sync.hpp"
 #include "../src/lens_sync.hpp"
+#include "../src/video_sync.hpp"
 #include "../src/protocol.hpp"
 
 #include <cstdio>
@@ -269,6 +270,25 @@ static void test_controls_sync()
 	CHECK(!s.stale() && s.now().ev == 1.0);
 }
 
+static void test_video_sync()
+{
+	VideoSync s;
+	VideoChoice obs;
+	s.from_obs(obs);
+	VideoChoice phone = obs;
+	phone.kbps = 15000;
+	s.from_phone(phone);
+	// OBS의 다른 설정이 갱신돼도 폰에서 정한 비트레이트를 지킨다
+	CHECK(!s.from_obs(obs) && s.now().kbps == 15000 && s.stale());
+	// OBS에서 FPS만 바꾸면 비트레이트는 폰 값 그대로
+	obs.fps = 60;
+	CHECK(s.from_obs(obs) && s.now().fps == 60 && s.now().kbps == 15000);
+	s.written();
+	CHECK(!s.stale() && !s.from_obs(s.now()));
+	s.from_phone(VideoChoice{0, 0, 0, 0});
+	CHECK(!s.stale());
+}
+
 int main()
 {
 	test_header_roundtrip();
@@ -283,6 +303,7 @@ int main()
 	test_audio_aligner();
 	test_lens_sync();
 	test_controls_sync();
+	test_video_sync();
 	if (failures) {
 		std::fprintf(stderr, "%d check(s) failed\n", failures);
 		return EXIT_FAILURE;

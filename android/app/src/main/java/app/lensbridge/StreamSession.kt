@@ -122,6 +122,8 @@ class StreamSession(
 
     // 발열: 사용자가 정한 비트레이트에 발열 단계별 비율을 곱해 적용한다.
     private var userBitrateKbps = 0
+    private var bitrateCheck: BitrateCheck? = null
+    private var liveBitrateIgnored = false // 이 폰의 인코더는 송출 중 비트레이트 변경을 무시한다 → 새로 만든다
     private var thermalFactor = 1.0
     private var coolSinceMs = 0L
     private val thermalThrottled get() = thermalFactor < 1.0
@@ -365,16 +367,24 @@ class StreamSession(
         }
         userBitrateKbps = kbps
         applyBitrate(if (thermalThrottled) " (발열로 ${(thermalFactor * 100).roundToInt()}% 적용)" else "")
+        sendVideo()
     }
 
     private fun applyBitrate(reason: String) {
         val cfg = current ?: return
         val kbps = (userBitrateKbps * thermalFactor).roundToInt().coerceAtLeast(500)
         if (kbps != cfg.bitrateKbps) {
-            if (encoder?.setBitrate(kbps) != true) {
-                onCameraNotice("인코더가 화질 변경을 거부했습니다")
+            // 카메라나 인코더를 바꾸는 중이면 지금 인코더에 요청만 한다 (다시 만들기가 겹치지 않게)
+            val busy = changingFormat || pending != null
+            if (!busy && (liveBitrateIgnored || encoder?.setBitrate(kbps) != true)) {
+                DiagLog.i(TAG, "비트레이트 $kbps kbps$reason: 인코더를 새로 만들어 적용")
+                bitrateCheck = null
+                recovering = false
+                replaceEncoder(cfg.copy(bitrateKbps = kbps))
                 return
             }
+            if (busy) encoder?.setBitrate(kbps)
+            bitrateCheck = BitrateCheck(cfg.bitrateKbps, kbps, stats.value.mbps * 1000.0)
             current = cfg.copy(bitrateKbps = kbps)
             lastGood = lastGood?.copy(bitrateKbps = kbps)
             pending?.put("bitrateKbps", kbps)
@@ -477,9 +487,17 @@ class StreamSession(
         return true
     }
 
+    /** 지금 해상도·FPS·비트레이트를 PC에 알린다. 폰에서 바꾼 값을 PC가 옛 값으로 덮어쓰지 않게. */
+    private fun sendVideo() {
+        val cfg = current ?: return
+        send(JSONObject().put("type", "video").put("width", cfg.width).put("height", cfg.height)
+            .put("fps", cfg.fps).put("bitrateKbps", userBitrateKbps))
+    }
+
     // Keep the control/video sockets and codec. New parameter sets precede the first keyframe.
     private fun replaceEncoder(config: StreamConfig) {
         changingFormat = true
+        bitrateCheck = null
         lens.value = lens.value.copy(ready = false, message = "영상 설정 적용 중…")
         camera?.release()
         camera = null
@@ -740,10 +758,24 @@ class StreamSession(
         val count = phoneLatencyCount.getAndSet(0)
         val sum = phoneLatencySumUs.getAndSet(0)
         if (first || seconds <= 0f) return
+        checkBitrate(bytes, seconds)
         stats.value = stats.value.copy(
             fps = frames / seconds, mbps = bytes * 8 / seconds / 1e6f,
             phoneMs = if (count > 0) (sum / count / 1000).toInt() else null,
         )
+    }
+
+    private fun checkBitrate(bytes: Long, seconds: Float) {
+        val check = bitrateCheck ?: return
+        if (changingFormat || pending != null) return
+        val followed = check.add(bytes, seconds.toDouble()) ?: return
+        bitrateCheck = null
+        if (followed) return
+        val cfg = current ?: return
+        liveBitrateIgnored = true
+        DiagLog.w(TAG, "인코더가 비트레이트 변경을 무시함 → ${cfg.bitrateKbps} kbps로 새로 만듦 (다음부터는 바로)")
+        recovering = false
+        replaceEncoder(cfg)
     }
 
     /** 멈춘 인코더는 입력 버퍼를 돌려주지 않아 카메라만 다시 열어서는 안 풀린다. 인코더째 새로 만든다. */
@@ -887,6 +919,7 @@ class StreamSession(
         pending?.let { applied ->
             applied.put("physicalCameraId", fixed ?: JSONObject.NULL).put("zoom", state.zoom.toDouble())
             send(JSONObject().put("type", "started").put("applied", applied))
+            sendVideo()
             sendControls()
             pending = null
             lastPacketMs = SystemClock.elapsedRealtime()

@@ -114,6 +114,9 @@ class CameraController(
     private var focusPoint: PointF? = null
     /** 사용자가 AE/AF 고정을 원함 */
     private var wantLock = false
+    private val guard = LockGuard() // 고정이 지켜지는지 보고, 안 지키는 기기면 직접 붙잡는다
+    private var guardLogMs = 0L
+    private var canSetFocusOff = false
     private var afScanning = false // 지점에 한 번 맞추는 중 (AF_MODE_AUTO + 트리거)
     private var afScanStartMs = 0L
     private var aeLocked = false
@@ -150,6 +153,8 @@ class CameraController(
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
         antiFlickerModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
         support = ControlSupport.of(chars)
+        canSetFocusOff = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            ?.contains(CameraMetadata.CONTROL_AF_MODE_OFF) == true
         if (config.height > 0) outputAspect = config.width.toFloat() / config.height
         requestedZoom = config.zoom
         openedSurface = surface
@@ -283,6 +288,7 @@ class CameraController(
         // 색 고정은 새 세션의 자동 화이트밸런스가 자리 잡은 뒤에 다시 건다
         awbLocked = false
         awbLockPendingMs = 0L
+        guard.end()
         applyControls(builder)
         // 렌즈를 고정하면 렌즈 자동 전환(줌 배율)과 충돌하므로 줌은 1배로 둔다
         defaultAfRegions = builder.get(CaptureRequest.CONTROL_AF_REGIONS)
@@ -389,6 +395,7 @@ class CameraController(
             if (closed) return@post
             focusPoint = point?.let { PointF(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f)) }
             wantLock = lock
+            guard.end()
             aeLocked = false
             aeLockPendingMs = 0L
             if (focusPoint == null && !lock) {
@@ -419,7 +426,9 @@ class CameraController(
             wantLock = lock
             afScanning = false
             aeLockPendingMs = 0L
+            guard.end()
             if (lock) {
+                beginGuard()
                 // 연속 AF에서 트리거를 보내면 지금 렌즈 위치에서 초점이 잠긴다. 노출은 바로 고정.
                 aeLocked = true
                 updateRepeating(CameraMetadata.CONTROL_AF_TRIGGER_START)
@@ -441,6 +450,7 @@ class CameraController(
     /** 지점에 한 번 초점을 맞추고(AUTO + 트리거), 고정을 원하면 노출이 자리 잡을 때 고정한다. */
     private fun startFocusScan() {
         val now = SystemClock.elapsedRealtime()
+        guard.end()
         aeLocked = false
         aeLockPendingMs = if (wantLock) now else 0L
         if (canFocus) {
@@ -460,9 +470,15 @@ class CameraController(
         val s = session ?: return
         b.set(
             CaptureRequest.CONTROL_AF_MODE,
-            if (afAutoMode && canFocus) CameraMetadata.CONTROL_AF_MODE_AUTO
-            else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+            when {
+                guard.active && canFocus && guard.focus == LockGuard.Focus.DISTANCE -> CameraMetadata.CONTROL_AF_MODE_OFF
+                canFocus && (afAutoMode || guard.active && guard.focus == LockGuard.Focus.SINGLE) ->
+                    CameraMetadata.CONTROL_AF_MODE_AUTO
+                else -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            },
         )
+        if (guard.active && guard.focus == LockGuard.Focus.DISTANCE)
+            guard.distance?.let { b.set(CaptureRequest.LENS_FOCUS_DISTANCE, it) }
         applyMetering(b)
         applyControls(b)
         b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
@@ -504,8 +520,39 @@ class CameraController(
             if ((settled && waited > AE_SETTLE_MIN_MS) || waited > AE_SETTLE_MAX_MS) {
                 aeLockPendingMs = 0L
                 aeLocked = true
+                beginGuard()
                 updateRepeating(null)
             }
+        }
+        if (guard.active && aeLocked && request.get(CaptureRequest.CONTROL_AE_LOCK) == true) checkLock(now, result)
+    }
+
+    private fun beginGuard() {
+        val now = SystemClock.elapsedRealtime()
+        guard.begin(now)
+        guardLogMs = now + 1_500
+    }
+
+    /** 고정한 뒤에도 노출·초점이 움직이면 고정한 순간의 값을 직접 지정한다. */
+    private fun checkLock(now: Long, result: CaptureResult) {
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+        val time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        val distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+        val exposure = if (iso == null || time == null || controls.manual) null
+            else LockGuard.Exposure(iso, time, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST))
+        val afLocked = if (!canFocus || afAutoMode) null
+            else afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                afState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+        if (guard.onResult(now, exposure, support.manual && canSetFocusOff, afLocked, distance)) {
+            DiagLog.w(TAG, "카메라가 고정을 지키지 않아 직접 붙잡음: 노출 ${if (guard.frozen != null) "값 지정" else "AE_LOCK"}, 초점 ${guard.focus}")
+            updateRepeating(null)
+        }
+        if (guardLogMs != 0L && now >= guardLogMs) {
+            guardLogMs = 0L
+            DiagLog.i(TAG, "고정 상태: AE $aeState, AF $afState, ISO $iso, 노출 ${time?.div(1000)}µs, 초점 $distance, " +
+                "방법 ${if (guard.frozen != null) "값 지정" else "AE_LOCK"}/${guard.focus}")
         }
     }
 
@@ -531,6 +578,7 @@ class CameraController(
                     else awbLockPendingMs = SystemClock.elapsedRealtime()
                 }
             }
+            if (guard.active) guard.rebaseExposure() // 밝기를 바꾸면 새 밝기에서 다시 붙잡는다
             if (old.manual && !value.manual && wantLock) {
                 // 자동 노출로 돌아가면 먼저 노출을 맞춘 뒤 다시 고정한다
                 aeLocked = false
@@ -542,14 +590,21 @@ class CameraController(
 
     private fun applyControls(b: CaptureRequest.Builder) {
         val manual = controls.manual && support.manual
+        val frozen = guard.frozen.takeIf { !manual && aeLocked }
         b.set(CaptureRequest.CONTROL_AE_MODE,
-            if (manual) CameraMetadata.CONTROL_AE_MODE_OFF else CameraMetadata.CONTROL_AE_MODE_ON)
+            if (manual || frozen != null) CameraMetadata.CONTROL_AE_MODE_OFF else CameraMetadata.CONTROL_AE_MODE_ON)
         if (manual) {
             val frameNs = 1_000_000_000L / (openedFps?.upper ?: 30).coerceAtLeast(1)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, controls.iso.coerceIn(support.isoMin, support.isoMax))
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (1_000_000_000L / controls.shutter.coerceAtLeast(1))
                 .coerceAtMost(frameNs).coerceIn(support.exposureMinNs, support.exposureMaxNs))
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs) // 셔터가 짧아도 FPS는 그대로
+        }
+        if (frozen != null) {
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, frozen.iso)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, frozen.timeNs)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / (openedFps?.upper ?: 30).coerceAtLeast(1))
+            frozen.boost?.let { b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it) }
         }
         if (support.hasEv) b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
             (controls.ev.coerceIn(support.evMin, support.evMax) / support.evStep).roundToInt())
